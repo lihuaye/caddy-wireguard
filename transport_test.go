@@ -165,6 +165,28 @@ func TestTransportProvisionWithApp(t *testing.T) {
 	if !strings.Contains(err.Error(), `unknown wireguard tunnel "nope"`) || !strings.Contains(err.Error(), "home") {
 		t.Fatalf("Provision(nope) error = %v, want unknown-tunnel message listing defined tunnels", err)
 	}
+
+	// AC7: the dial timeout must actually bound dials through the tunnel.
+	// The tunnel's peer endpoint has no listener, so a netstack dial never
+	// completes (SYNs are silently retransmitted); without the timeout this
+	// RoundTrip would hang until the request context — here unbounded — gave
+	// up.
+	timed := &Transport{TunnelName: "home", DialTimeout: caddy.Duration(250 * time.Millisecond)}
+	if err := timed.Provision(ctx); err != nil {
+		t.Fatalf("Provision(timed) error = %v", err)
+	}
+	defer func() { _ = timed.Cleanup() }()
+	req, err := http.NewRequest(http.MethodGet, "http://10.7.0.1/", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest() error = %v", err)
+	}
+	start := time.Now()
+	if _, err := timed.RoundTrip(req); err == nil {
+		t.Fatal("RoundTrip() through a dead tunnel error = nil, want dial timeout error")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("RoundTrip() through a dead tunnel returned after %v, want the 250ms dial_timeout to bound it", elapsed)
+	}
 }
 
 func TestTransportSetScheme(t *testing.T) {

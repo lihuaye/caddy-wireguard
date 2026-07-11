@@ -1,30 +1,23 @@
-// Package wireguard provides a userspace WireGuard outbound for caddy-anytls.
+// Package caddywireguard tunnels Caddy egress through userspace WireGuard.
 //
-// It registers under the caddy.listeners.anytls.outbounds namespace so that
-// AnyTLS egress can be tunneled to another exit host (for example a home
-// broadband server) instead of leaving directly from the machine that runs
-// Caddy. The tunnel is implemented entirely in userspace with wireguard-go and
-// a gVisor netstack, so it needs no kernel module, TUN device, or root.
+// The tunnel is implemented entirely in userspace with wireguard-go and a
+// gVisor netstack, so it needs no kernel module, TUN device, or root. Three
+// modules are provided:
 //
-// Build it into Caddy alongside caddy-anytls:
+//   - wireguard: a global app defining named tunnels that the other two
+//     modules reference by name and share (one device per key pair)
+//   - http.reverse_proxy.transport.wireguard: a reverse_proxy transport that
+//     dials upstreams through a named tunnel, e.g. to reach LAN services
+//     behind a home broadband connection from a public Caddy
+//   - caddy.listeners.anytls.outbounds.wireguard: an outbound for
+//     caddy-anytls that routes authenticated proxy egress through the tunnel
+//
+// Build it into Caddy:
 //
 //	xcaddy build \
-//	    --with github.com/evaneonf/caddy-anytls \
 //	    --with github.com/lihuaye/caddy-wireguard
 //
-// Example Caddyfile:
-//
-//	anytls {
-//	    user phone-1 strong-password
-//	    outbound wireguard {
-//	        private_key   <base64 client private key>
-//	        peer_public_key <base64 server public key>
-//	        endpoint      home.example.com:51820
-//	        address       10.7.0.2
-//	        allowed_ips   0.0.0.0/0 ::/0
-//	        persistent_keepalive 25
-//	    }
-//	}
+// See the README for configuration examples of all three modules.
 package caddywireguard
 
 import (

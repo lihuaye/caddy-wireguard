@@ -208,7 +208,7 @@ func (c *TunnelConfig) buildTunnel(ctx caddy.Context, logger *zap.Logger) (*Tunn
 		return nil, fmt.Errorf("create netstack tun: %w", err)
 	}
 
-	dev := device.NewDevice(tunDevice, conn.NewDefaultBind(), device.NewLogger(logLevel(c.LogLevel), "anytls-wireguard "))
+	dev := device.NewDevice(tunDevice, conn.NewDefaultBind(), device.NewLogger(logLevel(c.LogLevel), "caddy-wireguard "))
 	if err := dev.IpcSet(uapiConfig(privateKey, peerPublicKey, presharedKey, endpoint, c.PersistentKeepalive, allowedIPs)); err != nil {
 		dev.Close()
 		return nil, fmt.Errorf("configure wireguard device: %w", err)

@@ -36,6 +36,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -77,6 +78,11 @@ type Outbound struct {
 	// LogLevel is one of "silent", "error" (default) or "verbose".
 	LogLevel string `json:"log_level,omitempty"`
 
+	// mu guards device/net, which are set in Provision and cleared in Cleanup
+	// while handler goroutines may still call DialContext/ListenPacket during a
+	// config reload. localAddrs is written once in Provision and only read
+	// afterwards, so it needs no locking.
+	mu         sync.RWMutex
 	device     *device.Device
 	net        *netstack.Net
 	localAddrs []netip.Addr
@@ -117,6 +123,9 @@ func (o *Outbound) Provision(ctx caddy.Context) error {
 	if err != nil {
 		return err
 	}
+	if len(o.localAddrs) == 0 {
+		return fmt.Errorf("no valid tunnel address in %q", strings.Join(o.Addresses, " "))
+	}
 	dnsAddrs, err := parseAddresses(o.DNS)
 	if err != nil {
 		return fmt.Errorf("dns: %w", err)
@@ -155,8 +164,10 @@ func (o *Outbound) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("bring up wireguard device: %w", err)
 	}
 
+	o.mu.Lock()
 	o.device = dev
 	o.net = tnet
+	o.mu.Unlock()
 	logger.Info("wireguard outbound ready",
 		zap.String("endpoint", endpoint.String()),
 		zap.String("addresses", strings.Join(o.Addresses, ",")),
@@ -166,32 +177,82 @@ func (o *Outbound) Provision(ctx caddy.Context) error {
 
 // DialContext opens a TCP connection through the tunnel.
 func (o *Outbound) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	if o.net == nil {
+	o.mu.RLock()
+	tnet := o.net
+	o.mu.RUnlock()
+	if tnet == nil {
 		return nil, fmt.Errorf("wireguard outbound not provisioned")
 	}
-	return o.net.DialContext(ctx, network, address)
+	return tnet.DialContext(ctx, network, address)
 }
 
 // ListenPacket opens a UDP socket on the tunnel for UDP-over-TCP relaying.
+//
+// A netstack UDP socket is bound to a single address family, so a tunnel that
+// has both an IPv4 and an IPv6 address gets one socket per family wrapped in a
+// packet conn that dispatches each WriteTo by destination family; single-family
+// tunnels return the bare socket. This keeps UoT working for whichever families
+// the tunnel actually has a source address for.
 func (o *Outbound) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
-	if o.net == nil {
+	o.mu.RLock()
+	tnet := o.net
+	localAddrs := o.localAddrs
+	o.mu.RUnlock()
+	if tnet == nil {
 		return nil, fmt.Errorf("wireguard outbound not provisioned")
 	}
-	laddr := &net.UDPAddr{IP: net.IPv4zero, Port: 0}
-	if len(o.localAddrs) > 0 {
-		laddr = &net.UDPAddr{IP: o.localAddrs[0].AsSlice(), Port: 0}
+
+	v4Addr, v6Addr := firstOfEachFamily(localAddrs)
+
+	var v4, v6 net.PacketConn
+	var err error
+	if v4Addr.IsValid() {
+		if v4, err = tnet.ListenUDP(&net.UDPAddr{IP: v4Addr.AsSlice()}); err != nil {
+			return nil, fmt.Errorf("listen udp on %s: %w", v4Addr, err)
+		}
 	}
-	return o.net.ListenUDP(laddr)
+	if v6Addr.IsValid() {
+		if v6, err = tnet.ListenUDP(&net.UDPAddr{IP: v6Addr.AsSlice()}); err != nil {
+			if v4 != nil {
+				_ = v4.Close()
+			}
+			return nil, fmt.Errorf("listen udp on %s: %w", v6Addr, err)
+		}
+	}
+
+	switch {
+	case v4 != nil && v6 != nil:
+		return newDualStackPacketConn(v4, v6), nil
+	case v6 != nil:
+		return v6, nil
+	default:
+		return v4, nil
+	}
 }
 
 // Cleanup tears down the tunnel on config reload or shutdown.
 func (o *Outbound) Cleanup() error {
-	if o.device != nil {
-		o.device.Close()
-		o.device = nil
-		o.net = nil
+	o.mu.Lock()
+	dev := o.device
+	o.device = nil
+	o.net = nil
+	o.mu.Unlock()
+	if dev != nil {
+		dev.Close() // closes the netstack; in-flight dials on it fail fast
 	}
 	return nil
+}
+
+func firstOfEachFamily(addrs []netip.Addr) (v4, v6 netip.Addr) {
+	for _, addr := range addrs {
+		addr = addr.Unmap()
+		if addr.Is4() && !v4.IsValid() {
+			v4 = addr
+		} else if addr.Is6() && !v6.IsValid() {
+			v6 = addr
+		}
+	}
+	return v4, v6
 }
 
 func (o *Outbound) resolveEndpoint(ctx context.Context) (netip.AddrPort, error) {
@@ -213,7 +274,21 @@ func (o *Outbound) resolveEndpoint(ctx context.Context) (netip.AddrPort, error) 
 	if len(addrs) == 0 {
 		return netip.AddrPort{}, fmt.Errorf("resolve endpoint %q: no addresses", host)
 	}
-	return netip.AddrPortFrom(addrs[0].Unmap(), uint16(port)), nil
+	return netip.AddrPortFrom(pickEndpointAddr(addrs), uint16(port)), nil
+}
+
+// pickEndpointAddr chooses one endpoint address from a resolver result. It
+// prefers an IPv4 result: a WireGuard endpoint can only be one address, and RFC
+// 6724 tends to put AAAA first, so on an IPv4-only host an AAAA-first answer
+// would silently yield an unreachable endpoint and a dead tunnel. IPv4 is
+// reachable from a dual-stack host too; if only IPv6 resolves it is used as-is.
+func pickEndpointAddr(addrs []netip.Addr) netip.Addr {
+	for _, addr := range addrs {
+		if addr.Unmap().Is4() {
+			return addr.Unmap()
+		}
+	}
+	return addrs[0].Unmap()
 }
 
 // UnmarshalCaddyfile parses the wireguard outbound block.

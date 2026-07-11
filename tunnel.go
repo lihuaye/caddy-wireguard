@@ -58,6 +58,23 @@ type Tunnel struct {
 	localAddrs []netip.Addr
 }
 
+// isZero reports whether every tunnel option is unset. It backs the mutual
+// exclusion between an inline tunnel configuration and a reference to a named
+// tunnel in the wireguard app; it must check every TunnelConfig field, so keep
+// it in sync when fields are added.
+func (c *TunnelConfig) isZero() bool {
+	return c.PrivateKey == "" &&
+		c.PeerPublicKey == "" &&
+		c.PresharedKey == "" &&
+		c.Endpoint == "" &&
+		len(c.Addresses) == 0 &&
+		len(c.AllowedIPs) == 0 &&
+		len(c.DNS) == 0 &&
+		c.MTU == 0 &&
+		c.PersistentKeepalive == 0 &&
+		c.LogLevel == ""
+}
+
 // unmarshalCaddyfileOption parses the tunnel option at the dispenser's current
 // token into c. It is the single source of truth for the tunnel option set,
 // shared by every Caddyfile surface that configures a tunnel (the global

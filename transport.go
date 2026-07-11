@@ -3,7 +3,6 @@ package caddywireguard
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -64,14 +63,7 @@ func (t *Transport) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("a tunnel name is required")
 	}
 
-	appIface, err := ctx.AppIfConfigured("wireguard")
-	if err != nil {
-		if errors.Is(err, caddy.ErrNotConfigured) {
-			return fmt.Errorf("the wireguard app is not configured; add a global wireguard block defining tunnel %q", t.TunnelName)
-		}
-		return err
-	}
-	tunnel, err := appIface.(*App).Tunnel(t.TunnelName)
+	tunnel, err := resolveTunnel(ctx, t.TunnelName)
 	if err != nil {
 		return err
 	}

@@ -2,14 +2,17 @@ package caddywireguard
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
 
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 )
 
@@ -94,6 +97,164 @@ func TestUnmarshalCaddyfileRejectsUnknownOption(t *testing.T) {
 	if err := outbound.UnmarshalCaddyfile(dispenser); err == nil {
 		t.Fatal("UnmarshalCaddyfile() error = nil, want error for unknown option")
 	}
+}
+
+func TestUnmarshalCaddyfileTunnelReference(t *testing.T) {
+	dispenser := caddyfile.NewTestDispenser(`
+	wireguard {
+		tunnel home
+	}
+	`)
+	var outbound Outbound
+	if err := outbound.UnmarshalCaddyfile(dispenser); err != nil {
+		t.Fatalf("UnmarshalCaddyfile() error = %v", err)
+	}
+	if outbound.TunnelName != "home" {
+		t.Fatalf("TunnelName = %q, want home", outbound.TunnelName)
+	}
+
+	for name, input := range map[string]string{
+		"no arg":   "wireguard {\n\ttunnel\n}",
+		"two args": "wireguard {\n\ttunnel a b\n}",
+	} {
+		var o Outbound
+		if err := o.UnmarshalCaddyfile(caddyfile.NewTestDispenser(input)); err == nil {
+			t.Errorf("UnmarshalCaddyfile(tunnel %s) error = nil, want error", name)
+		}
+	}
+}
+
+// TestOutboundProvisionRejectsTunnelWithInlineOptions asserts the AC4 mutual
+// exclusion: a named-tunnel reference combined with any inline tunnel option
+// is a configuration error, caught before any app lookup or device build.
+func TestOutboundProvisionRejectsTunnelWithInlineOptions(t *testing.T) {
+	cases := map[string]TunnelConfig{
+		"private_key": {PrivateKey: "pk"},
+		"mtu":         {MTU: 1400},
+	}
+	for name, cfg := range cases {
+		o := &Outbound{TunnelConfig: cfg, TunnelName: "home"}
+		err := o.Provision(testCaddyContext())
+		if err == nil {
+			_ = o.Cleanup()
+			t.Fatalf("%s: Provision() error = nil, want mutual exclusion error", name)
+		}
+		if !strings.Contains(err.Error(), "cannot be combined with inline tunnel options") {
+			t.Fatalf("%s: Provision() error = %v", name, err)
+		}
+	}
+}
+
+// TestOutboundProvisionAppNotConfigured asserts the precise AC4 error when a
+// tunnel is referenced but no wireguard app exists in the config.
+func TestOutboundProvisionAppNotConfigured(t *testing.T) {
+	o := &Outbound{TunnelName: "home"}
+	err := o.Provision(testCaddyContext())
+	if err == nil {
+		t.Fatal("Provision() error = nil, want app-not-configured error")
+	}
+	if !strings.Contains(err.Error(), "wireguard app is not configured") {
+		t.Fatalf("Provision() error = %v, want app-not-configured message", err)
+	}
+}
+
+// TestOutboundInlineProvisionOwnsTunnel pins the inline path: the outbound
+// builds its own tunnel, owns it, and Cleanup closes it.
+func TestOutboundInlineProvisionOwnsTunnel(t *testing.T) {
+	o := &Outbound{TunnelConfig: *testTunnelConfig(t)}
+	if err := o.Provision(testCaddyContext()); err != nil {
+		t.Fatalf("Provision() error = %v", err)
+	}
+	o.mu.RLock()
+	owned := o.owned
+	o.mu.RUnlock()
+	if !owned {
+		_ = o.Cleanup()
+		t.Fatal("owned = false after inline Provision, want true")
+	}
+	if err := o.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+}
+
+// TestOutboundTunnelReferenceBorrowsAppTunnel provisions an outbound against
+// a real running config: the reference path must hand out the very *Tunnel
+// the app owns (AC2 sharing), reject unknown names (AC4), and Cleanup must
+// leave the borrowed tunnel running.
+func TestOutboundTunnelReferenceBorrowsAppTunnel(t *testing.T) {
+	cfgJSON := fmt.Sprintf(`{
+		"admin": {"disabled": true, "config": {"persist": false}},
+		"apps": {
+			"wireguard": {
+				"tunnels": {
+					"home": {
+						"private_key": %q,
+						"peer_public_key": %q,
+						"endpoint": "127.0.0.1:51820",
+						"addresses": ["10.7.0.2/32"],
+						"log_level": "silent"
+					}
+				}
+			}
+		}
+	}`, testKey(t), testKey(t))
+	if err := caddy.Load([]byte(cfgJSON), true); err != nil {
+		t.Fatalf("caddy.Load() error = %v", err)
+	}
+	defer func() {
+		if err := caddy.Stop(); err != nil {
+			t.Errorf("caddy.Stop() error = %v", err)
+		}
+	}()
+	ctx := caddy.ActiveContext()
+
+	appIface, err := ctx.AppIfConfigured("wireguard")
+	if err != nil {
+		t.Fatalf("AppIfConfigured() error = %v", err)
+	}
+	app := appIface.(*App)
+	appTunnel, err := app.Tunnel("home")
+	if err != nil {
+		t.Fatalf("Tunnel(home) error = %v", err)
+	}
+
+	o := &Outbound{TunnelName: "home"}
+	if err := o.Provision(ctx); err != nil {
+		t.Fatalf("Provision(home) error = %v", err)
+	}
+	o.mu.RLock()
+	borrowed := o.tunnel
+	o.mu.RUnlock()
+	if borrowed != appTunnel {
+		t.Fatalf("outbound borrowed tunnel %p, want the app's %p", borrowed, appTunnel)
+	}
+
+	unknown := &Outbound{TunnelName: "nope"}
+	if err := unknown.Provision(ctx); err == nil || !strings.Contains(err.Error(), `unknown wireguard tunnel "nope"`) {
+		t.Fatalf("Provision(nope) error = %v, want unknown tunnel error", err)
+	}
+
+	// Cleanup must not close the borrowed tunnel: the app owns it.
+	if err := o.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	if _, err := o.DialContext(context.Background(), "tcp", "10.7.0.1:80"); err == nil {
+		t.Fatal("DialContext() after Cleanup error = nil, want not-provisioned error")
+	}
+	again, err := app.Tunnel("home")
+	if err != nil {
+		t.Fatalf("Tunnel(home) after outbound Cleanup error = %v", err)
+	}
+	if again != appTunnel {
+		t.Fatalf("Tunnel(home) after Cleanup = %p, want the original %p", again, appTunnel)
+	}
+	// The tunnel must still be alive: binding a UDP socket on its netstack
+	// only works while the tunnel's NIC exists (i.e. it was not closed).
+	pc, err := appTunnel.ListenPacket(context.Background(), "udp", "")
+	if err != nil {
+		t.Fatalf("ListenPacket() on app tunnel after outbound Cleanup error = %v (tunnel closed?)", err)
+	}
+	_ = pc.Close()
 }
 
 func TestUAPIConfig(t *testing.T) {
@@ -197,6 +358,17 @@ func TestOutboundJSONMarshalIsFlat(t *testing.T) {
 		decoded.MTU != 1400 || decoded.PersistentKeepalive != 25 ||
 		strings.Join(decoded.Addresses, ",") != "10.7.0.2/32,fd00::2" {
 		t.Fatalf("json.Unmarshal(flat) decoded = %+v", decoded.TunnelConfig)
+	}
+
+	// The named-tunnel reference is omitempty — absent from all of the above,
+	// keeping inline configs byte-identical — and surfaces as a top-level
+	// "tunnel" key when set.
+	withRef, err := json.Marshal(&Outbound{TunnelName: "home"})
+	if err != nil {
+		t.Fatalf("json.Marshal(tunnel ref) error = %v", err)
+	}
+	if string(withRef) != `{"tunnel":"home"}` {
+		t.Fatalf(`json.Marshal(tunnel ref) = %s, want {"tunnel":"home"}`, withRef)
 	}
 }
 

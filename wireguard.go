@@ -41,18 +41,31 @@ func init() {
 	caddy.RegisterModule(&Outbound{})
 }
 
-// Outbound routes AnyTLS egress through a userspace WireGuard tunnel.
+// Outbound routes AnyTLS egress through a userspace WireGuard tunnel, either
+// configured inline or referenced by name from the global wireguard app.
 type Outbound struct {
 	// TunnelConfig holds the inline tunnel parameters. It is embedded
 	// anonymously so the JSON config surface stays flat (identical to before
-	// the tunnel core was extracted into its own type).
+	// the tunnel core was extracted into its own type). Mutually exclusive
+	// with TunnelName.
 	TunnelConfig
 
-	// mu guards tunnel, which is set in Provision and cleared in Cleanup while
-	// handler goroutines may still call DialContext/ListenPacket during a
-	// config reload.
+	// TunnelName references a named tunnel defined in the global wireguard
+	// app instead of configuring one inline. When set, the outbound shares
+	// the app-owned tunnel with every other referrer of that name (and never
+	// closes it); combining it with any inline tunnel option is a
+	// configuration error.
+	TunnelName string `json:"tunnel,omitempty"`
+
+	// mu guards tunnel and owned, which are set in Provision and cleared in
+	// Cleanup while handler goroutines may still call
+	// DialContext/ListenPacket during a config reload.
 	mu     sync.RWMutex
 	tunnel *Tunnel
+	// owned records whether this outbound built the tunnel itself (inline
+	// path) and therefore must close it in Cleanup; a tunnel borrowed from
+	// the wireguard app is left alone.
+	owned bool
 }
 
 // CaddyModule returns the Caddy module information.
@@ -63,17 +76,33 @@ func (*Outbound) CaddyModule() caddy.ModuleInfo {
 	}
 }
 
-// Provision brings up the userspace WireGuard interface.
+// Provision brings up the userspace WireGuard interface (inline path) or,
+// when a tunnel name is configured, borrows the shared tunnel from the global
+// wireguard app.
 func (o *Outbound) Provision(ctx caddy.Context) error {
-	logger := ctx.Logger(o)
-
-	tunnel, err := o.TunnelConfig.buildTunnel(ctx, logger)
-	if err != nil {
-		return err
+	var tunnel *Tunnel
+	var owned bool
+	if o.TunnelName != "" {
+		if !o.TunnelConfig.isZero() {
+			return fmt.Errorf("tunnel %q cannot be combined with inline tunnel options", o.TunnelName)
+		}
+		var err error
+		tunnel, err = resolveTunnel(ctx, o.TunnelName)
+		if err != nil {
+			return err
+		}
+	} else {
+		var err error
+		tunnel, err = o.TunnelConfig.buildTunnel(ctx, ctx.Logger(o))
+		if err != nil {
+			return err
+		}
+		owned = true
 	}
 
 	o.mu.Lock()
 	o.tunnel = tunnel
+	o.owned = owned
 	o.mu.Unlock()
 	return nil
 }
@@ -101,13 +130,15 @@ func (o *Outbound) ListenPacket(ctx context.Context, network, address string) (n
 	return tunnel.ListenPacket(ctx, network, address)
 }
 
-// Cleanup tears down the tunnel on config reload or shutdown.
+// Cleanup tears down the tunnel on config reload or shutdown. A tunnel
+// borrowed from the wireguard app is not closed: the app owns it and other
+// referrers may still be using it.
 func (o *Outbound) Cleanup() error {
 	o.mu.Lock()
-	tunnel := o.tunnel
-	o.tunnel = nil
+	tunnel, owned := o.tunnel, o.owned
+	o.tunnel, o.owned = nil, false
 	o.mu.Unlock()
-	if tunnel != nil {
+	if tunnel != nil && owned {
 		return tunnel.Close() // closes the netstack; in-flight dials on it fail fast
 	}
 	return nil
@@ -130,6 +161,14 @@ func (o *Outbound) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			continue
 		}
 		switch d.Val() {
+		case "tunnel":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			o.TunnelName = d.Val()
+			if d.NextArg() {
+				return d.ArgErr()
+			}
 		default:
 			return d.Errf("unrecognized wireguard outbound option %q", d.Val())
 		}

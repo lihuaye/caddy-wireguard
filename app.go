@@ -1,6 +1,7 @@
 package caddywireguard
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -109,6 +110,23 @@ func (a *App) Tunnel(name string) (*Tunnel, error) {
 		return nil, fmt.Errorf("unknown wireguard tunnel %q (no tunnels are defined in the wireguard app)", name)
 	}
 	return nil, fmt.Errorf("unknown wireguard tunnel %q (defined tunnels: %s)", name, strings.Join(defined, ", "))
+}
+
+// resolveTunnel looks up a named tunnel in the wireguard app on behalf of a
+// referring module's Provision. Both failure modes are configuration errors
+// reported at load time: a missing app — probed with AppIfConfigured so that
+// ctx.App does not silently instantiate an empty one — and an unknown tunnel
+// name. The returned tunnel is owned by the app; the caller borrows it and
+// must never close it.
+func resolveTunnel(ctx caddy.Context, name string) (*Tunnel, error) {
+	appIface, err := ctx.AppIfConfigured("wireguard")
+	if err != nil {
+		if errors.Is(err, caddy.ErrNotConfigured) {
+			return nil, fmt.Errorf("the wireguard app is not configured; add a global wireguard block defining tunnel %q", name)
+		}
+		return nil, err
+	}
+	return appIface.(*App).Tunnel(name)
 }
 
 // parseGlobalWireguard parses the `wireguard` global option block. Syntax:

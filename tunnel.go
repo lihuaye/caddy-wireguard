@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"go.uber.org/zap"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
@@ -55,6 +56,82 @@ type Tunnel struct {
 	device     *device.Device
 	net        *netstack.Net
 	localAddrs []netip.Addr
+}
+
+// unmarshalCaddyfileOption parses the tunnel option at the dispenser's current
+// token into c. It is the single source of truth for the tunnel option set,
+// shared by every Caddyfile surface that configures a tunnel (the global
+// wireguard app block and the anytls outbound block). It returns false —
+// leaving the dispenser at the same token — when the current token is not a
+// tunnel option, so callers can handle their own additional options or emit a
+// context-specific error.
+func (c *TunnelConfig) unmarshalCaddyfileOption(d *caddyfile.Dispenser) (bool, error) {
+	switch d.Val() {
+	case "private_key":
+		if !d.NextArg() {
+			return true, d.ArgErr()
+		}
+		c.PrivateKey = d.Val()
+	case "peer_public_key":
+		if !d.NextArg() {
+			return true, d.ArgErr()
+		}
+		c.PeerPublicKey = d.Val()
+	case "preshared_key":
+		if !d.NextArg() {
+			return true, d.ArgErr()
+		}
+		c.PresharedKey = d.Val()
+	case "endpoint":
+		if !d.NextArg() {
+			return true, d.ArgErr()
+		}
+		c.Endpoint = d.Val()
+	case "address", "addresses":
+		values := d.RemainingArgs()
+		if len(values) == 0 {
+			return true, d.ArgErr()
+		}
+		c.Addresses = append(c.Addresses, values...)
+	case "allowed_ips":
+		values := d.RemainingArgs()
+		if len(values) == 0 {
+			return true, d.ArgErr()
+		}
+		c.AllowedIPs = append(c.AllowedIPs, values...)
+	case "dns":
+		values := d.RemainingArgs()
+		if len(values) == 0 {
+			return true, d.ArgErr()
+		}
+		c.DNS = append(c.DNS, values...)
+	case "mtu":
+		if !d.NextArg() {
+			return true, d.ArgErr()
+		}
+		mtu, err := strconv.Atoi(d.Val())
+		if err != nil {
+			return true, d.Errf("parsing mtu: %v", err)
+		}
+		c.MTU = mtu
+	case "persistent_keepalive", "keepalive":
+		if !d.NextArg() {
+			return true, d.ArgErr()
+		}
+		keepalive, err := strconv.Atoi(d.Val())
+		if err != nil {
+			return true, d.Errf("parsing persistent_keepalive: %v", err)
+		}
+		c.PersistentKeepalive = keepalive
+	case "log_level":
+		if !d.NextArg() {
+			return true, d.ArgErr()
+		}
+		c.LogLevel = d.Val()
+	default:
+		return false, nil
+	}
+	return true, nil
 }
 
 // buildTunnel brings up a userspace WireGuard interface from the config. The
@@ -124,7 +201,7 @@ func (c *TunnelConfig) buildTunnel(ctx caddy.Context, logger *zap.Logger) (*Tunn
 		return nil, fmt.Errorf("bring up wireguard device: %w", err)
 	}
 
-	logger.Info("wireguard outbound ready",
+	logger.Info("wireguard tunnel ready",
 		zap.String("endpoint", endpoint.String()),
 		zap.String("addresses", strings.Join(c.Addresses, ",")),
 	)

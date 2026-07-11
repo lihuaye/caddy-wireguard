@@ -31,7 +31,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"strconv"
 	"sync"
 
 	"github.com/caddyserver/caddy/v2"
@@ -121,68 +120,16 @@ func (o *Outbound) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 		return d.ArgErr()
 	}
 	for d.NextBlock(0) {
+		// Tunnel options are shared with the global wireguard app block;
+		// outbound-specific options are handled below before erroring out.
+		matched, err := o.TunnelConfig.unmarshalCaddyfileOption(d)
+		if err != nil {
+			return err
+		}
+		if matched {
+			continue
+		}
 		switch d.Val() {
-		case "private_key":
-			if !d.NextArg() {
-				return d.ArgErr()
-			}
-			o.PrivateKey = d.Val()
-		case "peer_public_key":
-			if !d.NextArg() {
-				return d.ArgErr()
-			}
-			o.PeerPublicKey = d.Val()
-		case "preshared_key":
-			if !d.NextArg() {
-				return d.ArgErr()
-			}
-			o.PresharedKey = d.Val()
-		case "endpoint":
-			if !d.NextArg() {
-				return d.ArgErr()
-			}
-			o.Endpoint = d.Val()
-		case "address", "addresses":
-			values := d.RemainingArgs()
-			if len(values) == 0 {
-				return d.ArgErr()
-			}
-			o.Addresses = append(o.Addresses, values...)
-		case "allowed_ips":
-			values := d.RemainingArgs()
-			if len(values) == 0 {
-				return d.ArgErr()
-			}
-			o.AllowedIPs = append(o.AllowedIPs, values...)
-		case "dns":
-			values := d.RemainingArgs()
-			if len(values) == 0 {
-				return d.ArgErr()
-			}
-			o.DNS = append(o.DNS, values...)
-		case "mtu":
-			if !d.NextArg() {
-				return d.ArgErr()
-			}
-			mtu, err := strconv.Atoi(d.Val())
-			if err != nil {
-				return d.Errf("parsing mtu: %v", err)
-			}
-			o.MTU = mtu
-		case "persistent_keepalive", "keepalive":
-			if !d.NextArg() {
-				return d.ArgErr()
-			}
-			keepalive, err := strconv.Atoi(d.Val())
-			if err != nil {
-				return d.Errf("parsing persistent_keepalive: %v", err)
-			}
-			o.PersistentKeepalive = keepalive
-		case "log_level":
-			if !d.NextArg() {
-				return d.ArgErr()
-			}
-			o.LogLevel = d.Val()
 		default:
 			return d.Errf("unrecognized wireguard outbound option %q", d.Val())
 		}

@@ -1,9 +1,11 @@
 package caddywireguard
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"net/netip"
 	"strings"
 	"testing"
@@ -120,6 +122,81 @@ func TestUAPIConfig(t *testing.T) {
 	}
 	if strings.Contains(got, "persistent_keepalive_interval=") {
 		t.Fatalf("uapiConfig() unexpectedly contains keepalive:\n%s", got)
+	}
+}
+
+// TestOutboundJSONMarshalIsFlat pins the JSON config surface of Outbound: the
+// anonymous TunnelConfig embedding must serialize byte-for-byte identically to
+// the pre-refactor flat struct — same keys, same order, no nested object.
+func TestOutboundJSONMarshalIsFlat(t *testing.T) {
+	outbound := Outbound{
+		TunnelConfig: TunnelConfig{
+			PrivateKey:          "pk",
+			PeerPublicKey:       "ppk",
+			PresharedKey:        "psk",
+			Endpoint:            "home.example.com:51820",
+			Addresses:           []string{"10.7.0.2/32", "fd00::2"},
+			AllowedIPs:          []string{"0.0.0.0/0", "::/0"},
+			DNS:                 []string{"1.1.1.1"},
+			MTU:                 1400,
+			PersistentKeepalive: 25,
+			LogLevel:            "verbose",
+		},
+	}
+
+	got, err := json.Marshal(&outbound)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	want := `{"private_key":"pk","peer_public_key":"ppk","preshared_key":"psk",` +
+		`"endpoint":"home.example.com:51820","addresses":["10.7.0.2/32","fd00::2"],` +
+		`"allowed_ips":["0.0.0.0/0","::/0"],"dns":["1.1.1.1"],"mtu":1400,` +
+		`"persistent_keepalive":25,"log_level":"verbose"}`
+	if string(got) != want {
+		t.Fatalf("json.Marshal() =\n%s\nwant\n%s", got, want)
+	}
+
+	// No top-level value may be a nested object (the embedding must flatten).
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(got, &top); err != nil {
+		t.Fatalf("json.Unmarshal(top-level) error = %v", err)
+	}
+	wantKeys := []string{
+		"private_key", "peer_public_key", "preshared_key", "endpoint",
+		"addresses", "allowed_ips", "dns", "mtu", "persistent_keepalive",
+		"log_level",
+	}
+	if len(top) != len(wantKeys) {
+		t.Fatalf("top-level key count = %d, want %d (%v)", len(top), len(wantKeys), top)
+	}
+	for _, key := range wantKeys {
+		raw, ok := top[key]
+		if !ok {
+			t.Fatalf("top-level key %q missing", key)
+		}
+		if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+			t.Fatalf("top-level key %q holds a nested object: %s", key, raw)
+		}
+	}
+
+	// All fields are omitempty: a zero Outbound must marshal to {}.
+	empty, err := json.Marshal(&Outbound{})
+	if err != nil {
+		t.Fatalf("json.Marshal(zero) error = %v", err)
+	}
+	if string(empty) != "{}" {
+		t.Fatalf("json.Marshal(zero) = %s, want {}", empty)
+	}
+
+	// Flat JSON must round-trip into the promoted fields.
+	var decoded Outbound
+	if err := json.Unmarshal([]byte(want), &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(flat) error = %v", err)
+	}
+	if decoded.PrivateKey != "pk" || decoded.Endpoint != "home.example.com:51820" ||
+		decoded.MTU != 1400 || decoded.PersistentKeepalive != 25 ||
+		strings.Join(decoded.Addresses, ",") != "10.7.0.2/32,fd00::2" {
+		t.Fatalf("json.Unmarshal(flat) decoded = %+v", decoded.TunnelConfig)
 	}
 }
 

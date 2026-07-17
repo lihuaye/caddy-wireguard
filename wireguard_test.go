@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -384,5 +385,66 @@ func TestParseAddresses(t *testing.T) {
 	}
 	if addrs[0] != netip.MustParseAddr("10.7.0.2") {
 		t.Fatalf("addrs[0] = %v, want 10.7.0.2", addrs[0])
+	}
+}
+
+func TestEffectiveDNS(t *testing.T) {
+	tests := []struct {
+		name       string
+		configured []string
+		want       []netip.Addr
+		wantErr    bool
+	}{
+		{
+			name:       "unset falls back to public defaults",
+			configured: nil,
+			want:       []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("8.8.8.8")},
+		},
+		{
+			name:       "blank-only falls back to defaults",
+			configured: []string{" "},
+			want:       []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("8.8.8.8")},
+		},
+		{
+			name:       "configured resolvers win",
+			configured: []string{"9.9.9.9", "fd00::1"},
+			want:       []netip.Addr{netip.MustParseAddr("9.9.9.9"), netip.MustParseAddr("fd00::1")},
+		},
+		{
+			name:       "invalid resolver errors",
+			configured: []string{"not-an-ip"},
+			wantErr:    true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := effectiveDNS(tt.configured)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("effectiveDNS() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if tt.wantErr {
+				return
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("effectiveDNS() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// The default DNS slice must not be aliased: mutating one caller's result must
+// not corrupt the package default for the next tunnel.
+func TestEffectiveDNSDefaultIsNotAliased(t *testing.T) {
+	first, err := effectiveDNS(nil)
+	if err != nil {
+		t.Fatalf("effectiveDNS() error = %v", err)
+	}
+	first[0] = netip.MustParseAddr("127.0.0.1")
+	second, err := effectiveDNS(nil)
+	if err != nil {
+		t.Fatalf("effectiveDNS() error = %v", err)
+	}
+	if second[0] != netip.MustParseAddr("1.1.1.1") {
+		t.Fatalf("default DNS was mutated through a prior result: got %v", second[0])
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -181,7 +182,7 @@ func (c *TunnelConfig) buildTunnel(ctx caddy.Context, logger *zap.Logger) (*Tunn
 	if len(localAddrs) == 0 {
 		return nil, fmt.Errorf("no valid tunnel address in %q", strings.Join(c.Addresses, " "))
 	}
-	dnsAddrs, err := parseAddresses(c.DNS)
+	dnsAddrs, err := effectiveDNS(c.DNS)
 	if err != nil {
 		return nil, fmt.Errorf("dns: %w", err)
 	}
@@ -389,6 +390,30 @@ func decodeKey(value string) (string, error) {
 		return hex.EncodeToString(raw), nil
 	}
 	return "", errors.New("key must be a 32-byte base64 or hex value")
+}
+
+// defaultTunnelDNS lists the resolvers used when a tunnel sets no dns. Target
+// hostname resolution (the anytls outbound's LookupNetIP and reverse_proxy
+// upstreams) runs through the tunnel, so without any resolver every hostname
+// lookup would fail. These public resolvers are reachable over the default
+// full-tunnel allowed_ips; a tunnel that narrows allowed_ips to exclude them,
+// or that only ever dials literal IPs, can set its own dns or ignore this.
+var defaultTunnelDNS = []netip.Addr{
+	netip.MustParseAddr("1.1.1.1"),
+	netip.MustParseAddr("8.8.8.8"),
+}
+
+// effectiveDNS parses the configured dns resolvers, falling back to
+// defaultTunnelDNS when none are set.
+func effectiveDNS(configured []string) ([]netip.Addr, error) {
+	addrs, err := parseAddresses(configured)
+	if err != nil {
+		return nil, err
+	}
+	if len(addrs) == 0 {
+		return slices.Clone(defaultTunnelDNS), nil
+	}
+	return addrs, nil
 }
 
 func parseAddresses(values []string) ([]netip.Addr, error) {

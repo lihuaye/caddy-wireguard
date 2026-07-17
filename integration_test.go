@@ -328,6 +328,21 @@ func TestIntegrationWireGuardEndToEnd(t *testing.T) {
 
 		dialCtx, cancel := context.WithTimeout(context.Background(), integrationTimeout)
 		defer cancel()
+
+		// A literal target resolves through the tunnel without a DNS round-trip
+		// and must come back as the same address, filtered by family.
+		addrs, err := o.LookupNetIP(dialCtx, "ip", peerBAddr)
+		if err != nil {
+			t.Fatalf("Outbound.LookupNetIP() error = %v", err)
+		}
+		want := netip.MustParseAddr(peerBAddr)
+		if len(addrs) != 1 || addrs[0] != want {
+			t.Fatalf("LookupNetIP(%q) = %v, want [%v]", peerBAddr, addrs, want)
+		}
+		if v6, err := o.LookupNetIP(dialCtx, "ip6", peerBAddr); err == nil {
+			t.Fatalf("LookupNetIP(ip6) on IPv4 literal = %v, want no-suitable-address error", v6)
+		}
+
 		tcpConn, err := o.DialContext(dialCtx, "tcp", net.JoinHostPort(peerBAddr, "80"))
 		if err != nil {
 			t.Fatalf("Outbound.DialContext() error = %v", err)

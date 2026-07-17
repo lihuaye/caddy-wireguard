@@ -24,6 +24,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 
 	"github.com/caddyserver/caddy/v2"
@@ -98,6 +99,19 @@ func (o *Outbound) Provision(ctx caddy.Context) error {
 	o.owned = owned
 	o.mu.Unlock()
 	return nil
+}
+
+// LookupNetIP resolves host through the tunnel so target DNS shares the tunnel
+// egress path instead of using the Caddy host's resolver. See Tunnel.LookupNetIP
+// for the network-family semantics.
+func (o *Outbound) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	o.mu.RLock()
+	tunnel := o.tunnel
+	o.mu.RUnlock()
+	if tunnel == nil {
+		return nil, fmt.Errorf("wireguard outbound not provisioned")
+	}
+	return tunnel.LookupNetIP(ctx, network, host)
 }
 
 // DialContext opens a TCP connection through the tunnel.
@@ -180,6 +194,7 @@ var (
 // (structurally identical to anytls.Outbound, kept local to avoid importing the
 // main module and its dependency tree).
 var _ interface {
+	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 	ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error)
 } = (*Outbound)(nil)

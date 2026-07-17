@@ -119,7 +119,7 @@ anytls {
 | `endpoint` | 内联时必填 | 无 | 对端 UDP 端点 `host:port`，host 在启动时解析一次 |
 | `address` | 内联时必填 | 无 | 隧道接口本端地址，可写多个；`/prefix` 后缀会被忽略 |
 | `allowed_ips` | 否 | `0.0.0.0/0 ::/0` | 路由进隧道的目标网段 |
-| `dns` | 否 | 无 | 隧道内可达的解析器，仅当 netstack 需要解析主机名时用到 |
+| `dns` | 否 | 无 | 隧道内可达的解析器；anytls 出站解析目标主机名（`LookupNetIP`）时经此查询，故有主机名目标时必填（纯字面 IP 目标可省） |
 | `mtu` | 否 | `1420` | 隧道接口 MTU（见「说明与限制」的 MTU 一节） |
 | `persistent_keepalive` / `keepalive` | 否 | `0`（关闭） | 保活间隔（秒），对端在 NAT 后建议设 25 |
 | `log_level` | 否 | `error` | `silent` / `error` / `verbose` |
@@ -163,7 +163,7 @@ AllowedIPs = 10.7.0.2/32
 - **家宽换 IP 后隧道不会自愈。** `endpoint` 的域名只在启动时解析一次；家宽重拨换 IP（DDNS 更新了域名）后，Caddy 会一直朝旧 IP 发包，**全部经隧道的服务不可用，直到手动 `caddy reload`**。缓解：用 cron 定时 reload，或监控探活失败时触发 reload。运行时重解析在计划中，尚未实现。
 - **不要在运行着同密钥实例的机器上跑 `caddy validate`。** validate 和失败的 reload 都会走完整 Provision——真实建 device、bind UDP、发起握手，瞬间抢走生产实例的 endpoint（有 keepalive 时约一个保活周期内自愈）。
 - **MTU：默认 `1420` 按 underlay MTU 1500 计算。** 家宽常见 PPPoE（MTU 1492）或 IPv6 underlay 时外层 UDP 会超限分片，而家用路由器/运营商普遍丢分片，症状是「小请求正常、大响应卡死」。PPPoE 建议 `mtu 1412` 或更小（IPv4 underlay：underlay MTU − 80；IPv6 underlay 再减 20）。
-- 域名解析仍在运行 Caddy 的机器上完成（anytls 用于目标策略校验），隧道只承载到已解析 IP 的连接；netstack 内的主机名解析只认隧道 `dns` 配置。`endpoint` 为域名时优先选用 IPv4 解析结果，避免 AAAA 优先而本机无 IPv6 时握手到不可达地址。
+- **anytls 出站场景下目标域名经隧道解析。** 出站实现了 anytls 的 `LookupNetIP`：认证用户的目标主机名由隧道内 netstack 向隧道 `dns` 配置的解析器查询，解析结果回给 anytls 做目标策略校验后再拨号——DNS 与目标流量走同一出口，不经运行 Caddy 机器的系统解析器泄漏。**因此隧道必须配置 `dns`**，否则目标主机名无法解析（字面 IP 目标不受影响，netstack 直接短路返回）。`endpoint`（WireGuard 服务器地址）的解析是例外：建隧道前隧道尚不存在，仍用宿主机解析器，且域名 endpoint 优先选用 IPv4 结果，避免 AAAA 优先而本机无 IPv6 时握手到不可达地址。
 - UDP over TCP（UoT，anytls 出站场景）通过隧道内的 netstack UDP socket 转发。netstack 的 UDP socket 是单地址族的：隧道同时配置 IPv4 和 IPv6 地址时会各开一个 socket 按目标地址族分发；只配一个族时另一族的 UoT 目标不可达。
 - 隧道内的 TCP 连接是 gVisor netstack 连接，**没有操作系统级 TCP keepalive**。对端静默死亡时，reverse_proxy 场景靠 `dial_timeout` + 健康检查兜底，anytls 场景靠会话 `idle_timeout` 回收。`persistent_keepalive` 只保活 WireGuard 隧道本身，不覆盖隧道内的单条 TCP 流。
 - 配置 reload / 卸载时隧道会被主动关闭（`caddy.CleanerUpper`）；共享隧道归 App 所有，transport/出站只借用、不关闭。

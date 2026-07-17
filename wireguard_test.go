@@ -241,6 +241,9 @@ func TestOutboundTunnelReferenceBorrowsAppTunnel(t *testing.T) {
 	if _, err := o.DialContext(context.Background(), "tcp", "10.7.0.1:80"); err == nil {
 		t.Fatal("DialContext() after Cleanup error = nil, want not-provisioned error")
 	}
+	if _, err := o.LookupNetIP(context.Background(), "ip", "example.com"); err == nil {
+		t.Fatal("LookupNetIP() after Cleanup error = nil, want not-provisioned error")
+	}
 	again, err := app.Tunnel("home")
 	if err != nil {
 		t.Fatalf("Tunnel(home) after outbound Cleanup error = %v", err)

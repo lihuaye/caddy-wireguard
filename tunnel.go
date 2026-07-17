@@ -230,6 +230,42 @@ func (t *Tunnel) DialContext(ctx context.Context, network, address string) (net.
 	return t.net.DialContext(ctx, network, address)
 }
 
+// LookupNetIP resolves host through the tunnel's netstack, sending DNS queries
+// to the tunnel's configured DNS servers so name resolution shares the tunnel
+// egress path instead of leaking to the Caddy host's resolver. It follows
+// net.Resolver.LookupNetIP network semantics: "ip" returns both families,
+// "ip4"/"ip6" restrict to one. A literal IP is returned as-is by netstack
+// without a DNS round-trip.
+func (t *Tunnel) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	hosts, err := t.net.LookupContextHost(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	addrs := make([]netip.Addr, 0, len(hosts))
+	for _, h := range hosts {
+		addr, parseErr := netip.ParseAddr(h)
+		if parseErr != nil {
+			continue
+		}
+		addr = addr.Unmap()
+		switch network {
+		case "ip4":
+			if !addr.Is4() {
+				continue
+			}
+		case "ip6":
+			if !addr.Is6() {
+				continue
+			}
+		}
+		addrs = append(addrs, addr)
+	}
+	if len(addrs) == 0 {
+		return nil, &net.DNSError{Err: "no suitable address found", Name: host, IsNotFound: true}
+	}
+	return addrs, nil
+}
+
 // ListenPacket opens a UDP socket on the tunnel.
 //
 // A netstack UDP socket is bound to a single address family, so a tunnel that

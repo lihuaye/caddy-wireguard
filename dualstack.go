@@ -1,7 +1,7 @@
 package caddywireguard
 
 import (
-	"fmt"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -73,25 +73,20 @@ func (c *dualStackPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 
+// WriteTo dispatches by destination family. Both sockets are always non-nil:
+// the constructor is only reached when the tunnel has a source address of each
+// family (see Tunnel.ListenPacket).
 func (c *dualStackPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	conn := c.v4
 	if addrIsIPv6(addr) {
 		conn = c.v6
-	}
-	if conn == nil {
-		return 0, fmt.Errorf("no tunnel source address for destination %s", addr)
 	}
 	return conn.WriteTo(p, addr)
 }
 
 func (c *dualStackPacketConn) Close() error {
 	c.closeOnce.Do(func() { close(c.closed) })
-	err4 := c.v4.Close()
-	err6 := c.v6.Close()
-	if err4 != nil {
-		return err4
-	}
-	return err6
+	return errors.Join(c.v4.Close(), c.v6.Close())
 }
 
 // LocalAddr reports the IPv4 socket's address; the pair shares one logical conn.
@@ -100,27 +95,15 @@ func (c *dualStackPacketConn) LocalAddr() net.Addr {
 }
 
 func (c *dualStackPacketConn) SetDeadline(t time.Time) error {
-	err4 := c.v4.SetDeadline(t)
-	if err6 := c.v6.SetDeadline(t); err6 != nil {
-		return err6
-	}
-	return err4
+	return errors.Join(c.v4.SetDeadline(t), c.v6.SetDeadline(t))
 }
 
 func (c *dualStackPacketConn) SetReadDeadline(t time.Time) error {
-	err4 := c.v4.SetReadDeadline(t)
-	if err6 := c.v6.SetReadDeadline(t); err6 != nil {
-		return err6
-	}
-	return err4
+	return errors.Join(c.v4.SetReadDeadline(t), c.v6.SetReadDeadline(t))
 }
 
 func (c *dualStackPacketConn) SetWriteDeadline(t time.Time) error {
-	err4 := c.v4.SetWriteDeadline(t)
-	if err6 := c.v6.SetWriteDeadline(t); err6 != nil {
-		return err6
-	}
-	return err4
+	return errors.Join(c.v4.SetWriteDeadline(t), c.v6.SetWriteDeadline(t))
 }
 
 func addrIsIPv6(addr net.Addr) bool {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -171,7 +172,7 @@ func (c *TunnelConfig) buildTunnel(ctx caddy.Context, logger *zap.Logger) (*Tunn
 	}
 
 	if len(c.Addresses) == 0 {
-		return nil, fmt.Errorf("at least one tunnel address is required")
+		return nil, errors.New("at least one tunnel address is required")
 	}
 	localAddrs, err := parseAddresses(c.Addresses)
 	if err != nil {
@@ -379,7 +380,7 @@ func uapiConfig(privateKey, peerPublicKey, presharedKey string, endpoint netip.A
 func decodeKey(value string) (string, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
-		return "", fmt.Errorf("key must not be empty")
+		return "", errors.New("key must not be empty")
 	}
 	if raw, err := base64.StdEncoding.DecodeString(value); err == nil && len(raw) == 32 {
 		return hex.EncodeToString(raw), nil
@@ -387,7 +388,7 @@ func decodeKey(value string) (string, error) {
 	if raw, err := hex.DecodeString(value); err == nil && len(raw) == 32 {
 		return hex.EncodeToString(raw), nil
 	}
-	return "", fmt.Errorf("key must be a 32-byte base64 or hex value")
+	return "", errors.New("key must be a 32-byte base64 or hex value")
 }
 
 func parseAddresses(values []string) ([]netip.Addr, error) {

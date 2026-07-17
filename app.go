@@ -59,7 +59,7 @@ func (a *App) Provision(ctx caddy.Context) error {
 	a.tunnels = make(map[string]*Tunnel, len(a.Tunnels))
 	for _, name := range slices.Sorted(maps.Keys(a.Tunnels)) {
 		if strings.TrimSpace(name) == "" {
-			return fmt.Errorf("wireguard tunnel name must not be empty")
+			return errors.New("wireguard tunnel name must not be empty")
 		}
 		cfg := a.Tunnels[name]
 		if cfg == nil {

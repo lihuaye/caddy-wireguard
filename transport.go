@@ -72,7 +72,7 @@ func (t *Transport) Provision(ctx caddy.Context) error {
 	if t.TLS != nil {
 		tlsConfig, err = t.TLS.MakeTLSClientConfig(ctx)
 		if err != nil {
-			return fmt.Errorf("making TLS client config: %v", err)
+			return fmt.Errorf("making TLS client config: %w", err)
 		}
 		// tlsConfig may be nil here (all-default TLS settings); a nil
 		// TLSClientConfig on http.Transport is valid and means stdlib

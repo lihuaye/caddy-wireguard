@@ -196,7 +196,7 @@ func selfSignedCert(t *testing.T) tls.Certificate {
 // context and returns the body and response.
 func roundTripBody(t *testing.T, rt http.RoundTripper, rawURL string) (string, *http.Response) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), integrationTimeout)
+	ctx, cancel := context.WithTimeout(t.Context(), integrationTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -326,7 +326,7 @@ func TestIntegrationWireGuardEndToEnd(t *testing.T) {
 			t.Fatalf("outbound tunnel = %p, want the app's %p", borrowed, appTunnel)
 		}
 
-		dialCtx, cancel := context.WithTimeout(context.Background(), integrationTimeout)
+		dialCtx, cancel := context.WithTimeout(t.Context(), integrationTimeout)
 		defer cancel()
 
 		// A literal target resolves through the tunnel without a DNS round-trip

@@ -2,7 +2,6 @@ package caddywireguard
 
 import (
 	"bytes"
-	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -134,7 +133,7 @@ func TestOutboundProvisionRejectsTunnelWithInlineOptions(t *testing.T) {
 	}
 	for name, cfg := range cases {
 		o := &Outbound{TunnelConfig: cfg, TunnelName: "home"}
-		err := o.Provision(testCaddyContext())
+		err := o.Provision(testCaddyContext(t))
 		if err == nil {
 			_ = o.Cleanup()
 			t.Fatalf("%s: Provision() error = nil, want mutual exclusion error", name)
@@ -149,7 +148,7 @@ func TestOutboundProvisionRejectsTunnelWithInlineOptions(t *testing.T) {
 // tunnel is referenced but no wireguard app exists in the config.
 func TestOutboundProvisionAppNotConfigured(t *testing.T) {
 	o := &Outbound{TunnelName: "home"}
-	err := o.Provision(testCaddyContext())
+	err := o.Provision(testCaddyContext(t))
 	if err == nil {
 		t.Fatal("Provision() error = nil, want app-not-configured error")
 	}
@@ -162,7 +161,7 @@ func TestOutboundProvisionAppNotConfigured(t *testing.T) {
 // builds its own tunnel, owns it, and Cleanup closes it.
 func TestOutboundInlineProvisionOwnsTunnel(t *testing.T) {
 	o := &Outbound{TunnelConfig: *testTunnelConfig(t)}
-	if err := o.Provision(testCaddyContext()); err != nil {
+	if err := o.Provision(testCaddyContext(t)); err != nil {
 		t.Fatalf("Provision() error = %v", err)
 	}
 	o.mu.RLock()
@@ -238,10 +237,10 @@ func TestOutboundTunnelReferenceBorrowsAppTunnel(t *testing.T) {
 	if err := o.Cleanup(); err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
-	if _, err := o.DialContext(context.Background(), "tcp", "10.7.0.1:80"); err == nil {
+	if _, err := o.DialContext(t.Context(), "tcp", "10.7.0.1:80"); err == nil {
 		t.Fatal("DialContext() after Cleanup error = nil, want not-provisioned error")
 	}
-	if _, err := o.LookupNetIP(context.Background(), "ip", "example.com"); err == nil {
+	if _, err := o.LookupNetIP(t.Context(), "ip", "example.com"); err == nil {
 		t.Fatal("LookupNetIP() after Cleanup error = nil, want not-provisioned error")
 	}
 	again, err := app.Tunnel("home")
@@ -253,7 +252,7 @@ func TestOutboundTunnelReferenceBorrowsAppTunnel(t *testing.T) {
 	}
 	// The tunnel must still be alive: binding a UDP socket on its netstack
 	// only works while the tunnel's NIC exists (i.e. it was not closed).
-	pc, err := appTunnel.ListenPacket(context.Background(), "udp", "")
+	pc, err := appTunnel.ListenPacket(t.Context(), "udp", "")
 	if err != nil {
 		t.Fatalf("ListenPacket() on app tunnel after outbound Cleanup error = %v (tunnel closed?)", err)
 	}

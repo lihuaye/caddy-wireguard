@@ -1,7 +1,6 @@
 package caddywireguard
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -40,8 +39,8 @@ func testTunnelConfig(t *testing.T) *TunnelConfig {
 
 // testCaddyContext returns a bare context, enough for provisioning paths that
 // need only a logger and a context.Context (no config lookup).
-func testCaddyContext() caddy.Context {
-	return caddy.Context{Context: context.Background()}
+func testCaddyContext(t *testing.T) caddy.Context {
+	return caddy.Context{Context: t.Context()}
 }
 
 func TestParseGlobalWireguard(t *testing.T) {
@@ -172,7 +171,7 @@ func TestParseGlobalWireguardRejectsSecondBlock(t *testing.T) {
 
 func TestAppProvisionNilTunnels(t *testing.T) {
 	app := new(App)
-	if err := app.Provision(testCaddyContext()); err != nil {
+	if err := app.Provision(testCaddyContext(t)); err != nil {
 		t.Fatalf("Provision(nil tunnels) error = %v", err)
 	}
 	if _, err := app.Tunnel("home"); err == nil {
@@ -187,7 +186,7 @@ func TestAppProvisionNilTunnels(t *testing.T) {
 // same *Tunnel pointer, i.e. all referrers share one device.
 func TestAppTunnelSharing(t *testing.T) {
 	app := &App{Tunnels: map[string]*TunnelConfig{"home": testTunnelConfig(t)}}
-	if err := app.Provision(testCaddyContext()); err != nil {
+	if err := app.Provision(testCaddyContext(t)); err != nil {
 		t.Fatalf("Provision() error = %v", err)
 	}
 	t.Cleanup(func() { _ = app.Cleanup() })
@@ -227,7 +226,7 @@ func TestAppPartialProvisionCleanup(t *testing.T) {
 		"b-bad":  bad,
 	}}
 
-	err := app.Provision(testCaddyContext())
+	err := app.Provision(testCaddyContext(t))
 	if err == nil {
 		_ = app.Cleanup()
 		t.Fatal("Provision() error = nil, want failure on the bad tunnel")
@@ -253,7 +252,7 @@ func TestAppPartialProvisionCleanup(t *testing.T) {
 
 func TestAppProvisionRejectsBadTunnelEntries(t *testing.T) {
 	app := &App{Tunnels: map[string]*TunnelConfig{"": testTunnelConfig(t)}}
-	err := app.Provision(testCaddyContext())
+	err := app.Provision(testCaddyContext(t))
 	if err == nil {
 		_ = app.Cleanup()
 		t.Fatal("Provision(empty name) error = nil, want error")
@@ -263,7 +262,7 @@ func TestAppProvisionRejectsBadTunnelEntries(t *testing.T) {
 	}
 
 	app = &App{Tunnels: map[string]*TunnelConfig{"home": nil}}
-	err = app.Provision(testCaddyContext())
+	err = app.Provision(testCaddyContext(t))
 	if err == nil {
 		_ = app.Cleanup()
 		t.Fatal("Provision(nil config) error = nil, want error")

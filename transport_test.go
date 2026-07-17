@@ -96,7 +96,7 @@ func TestTransportEffectiveDialTimeout(t *testing.T) {
 
 func TestTransportProvisionRequiresTunnelName(t *testing.T) {
 	tr := new(Transport)
-	err := tr.Provision(testCaddyContext())
+	err := tr.Provision(testCaddyContext(t))
 	if err == nil {
 		t.Fatal("Provision() error = nil, want missing tunnel name error")
 	}
@@ -109,7 +109,7 @@ func TestTransportProvisionRequiresTunnelName(t *testing.T) {
 // no wireguard app exists in the config (AppIfConfigured/ErrNotConfigured).
 func TestTransportProvisionAppNotConfigured(t *testing.T) {
 	tr := &Transport{TunnelName: "home"}
-	err := tr.Provision(testCaddyContext())
+	err := tr.Provision(testCaddyContext(t))
 	if err == nil {
 		t.Fatal("Provision() error = nil, want app-not-configured error")
 	}

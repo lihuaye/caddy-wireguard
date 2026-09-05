@@ -227,14 +227,33 @@ func (c *TunnelConfig) buildTunnel(ctx caddy.Context, logger *zap.Logger) (*Tunn
 	return &Tunnel{device: dev, net: tnet, localAddrs: localAddrs}, nil
 }
 
-// DialContext opens a TCP connection through the tunnel.
+// DialContext opens a TCP connection through the tunnel. A hostname is
+// resolved by netstack against the tunnel's DNS servers.
 func (t *Tunnel) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	return t.net.DialContext(ctx, network, address)
 }
 
+// dialTCP opens a TCP connection to an already-resolved address through the
+// tunnel. ctx only bounds the connect; the returned connection outlives it.
+func (t *Tunnel) dialTCP(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
+	conn, err := t.net.DialContextTCPAddrPort(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+// families reports which address families the tunnel has a source address
+// for. Targets of another family are unreachable through it.
+func (t *Tunnel) families() (v4, v6 bool) {
+	v4Addr, v6Addr := firstOfEachFamily(t.localAddrs)
+	return v4Addr.IsValid(), v6Addr.IsValid()
+}
+
 // LookupNetIP resolves host through the tunnel's netstack, sending DNS queries
 // to the tunnel's configured DNS servers so name resolution shares the tunnel
-// egress path instead of leaking to the Caddy host's resolver. It follows
+// egress path instead of leaking to the Caddy host's resolver. The anytls
+// outbound resolves its targets with it before applying policy. It follows
 // net.Resolver.LookupNetIP network semantics: "ip" returns both families,
 // "ip4"/"ip6" restrict to one. A literal IP is returned as-is by netstack
 // without a DNS round-trip.
@@ -393,7 +412,7 @@ func decodeKey(value string) (string, error) {
 }
 
 // defaultTunnelDNS lists the resolvers used when a tunnel sets no dns. Target
-// hostname resolution (the anytls outbound's LookupNetIP and reverse_proxy
+// hostname resolution (the anytls outbound's targets and reverse_proxy
 // upstreams) runs through the tunnel, so without any resolver every hostname
 // lookup would fail. These public resolvers are reachable over the default
 // full-tunnel allowed_ips; a tunnel that narrows allowed_ips to exclude them,

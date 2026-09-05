@@ -10,7 +10,8 @@
 //     dials upstreams through a named tunnel, e.g. to reach LAN services
 //     behind a home broadband connection from a public Caddy
 //   - caddy.listeners.anytls.outbounds.wireguard: an outbound for
-//     caddy-anytls that routes authenticated proxy egress through the tunnel
+//     caddy-anytls (v0.4.0 or later) that routes authenticated proxy egress
+//     through the tunnel
 //
 // Build it into Caddy:
 //
@@ -22,21 +23,31 @@ package caddywireguard
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
-	"net/netip"
+	"strconv"
 	"sync"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	anytls "github.com/evaneonf/caddy-anytls"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 func init() {
 	caddy.RegisterModule(&Outbound{})
 }
 
+var errNotProvisioned = errors.New("wireguard outbound not provisioned")
+
 // Outbound routes AnyTLS egress through a userspace WireGuard tunnel, either
 // configured inline or referenced by name from the global wireguard app.
+//
+// It is a stream-level outbound: caddy-anytls decodes each session locally
+// and hands every TCP target and UDP flow to DialContext / OpenPacket. The
+// outbound owns target resolution (through the tunnel's DNS) and the private
+// target policy.
 type Outbound struct {
 	// TunnelConfig holds the inline tunnel parameters. It is embedded
 	// anonymously so the JSON config surface stays flat (identical to before
@@ -51,9 +62,17 @@ type Outbound struct {
 	// configuration error.
 	TunnelName string `json:"tunnel,omitempty"`
 
+	// AllowPrivateTargets lets authenticated users reach private, loopback,
+	// link-local and similar targets through the tunnel. It is off by
+	// default: a full-tunnel exit usually sits on a home LAN, which every
+	// proxy user could otherwise scan. This keeps the default caddy-anytls
+	// enforced itself before v0.4.0. A domain that resolves to any private
+	// address is refused as a whole.
+	AllowPrivateTargets bool `json:"allow_private_targets,omitempty"`
+
 	// mu guards tunnel and owned, which are set in Provision and cleared in
 	// Cleanup while handler goroutines may still call
-	// DialContext/ListenPacket during a config reload.
+	// DialContext/OpenPacket during a config reload.
 	mu     sync.RWMutex
 	tunnel *Tunnel
 	// owned records whether this outbound built the tunnel itself (inline
@@ -101,40 +120,52 @@ func (o *Outbound) Provision(ctx caddy.Context) error {
 	return nil
 }
 
-// LookupNetIP resolves host through the tunnel so target DNS shares the tunnel
-// egress path instead of using the Caddy host's resolver. See Tunnel.LookupNetIP
-// for the network-family semantics.
-func (o *Outbound) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
-	o.mu.RLock()
-	tunnel := o.tunnel
-	o.mu.RUnlock()
-	if tunnel == nil {
-		return nil, fmt.Errorf("wireguard outbound not provisioned")
-	}
-	return tunnel.LookupNetIP(ctx, network, host)
+// HandleSession lets caddy-anytls decode the session locally and dispatch
+// each of its streams through this outbound.
+func (o *Outbound) HandleSession(_ context.Context, session *anytls.OutboundSession) error {
+	return session.ServeLocal(o)
 }
 
-// DialContext opens a TCP connection through the tunnel.
-func (o *Outbound) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	o.mu.RLock()
-	tunnel := o.tunnel
-	o.mu.RUnlock()
-	if tunnel == nil {
-		return nil, fmt.Errorf("wireguard outbound not provisioned")
+// DialContext opens a TCP connection to destination through the tunnel. A
+// domain target is resolved by the tunnel's DNS, checked against the private
+// target policy, and then dialed address by address within ctx's deadline.
+func (o *Outbound) DialContext(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	tunnel, err := o.currentTunnel()
+	if err != nil {
+		return nil, err
 	}
-	return tunnel.DialContext(ctx, network, address)
+	addrs, err := resolveTarget(ctx, tunnel, destination, o.AllowPrivateTargets)
+	if err != nil {
+		return nil, err
+	}
+	return dialTarget(ctx, tunnel, addrs, destination.Port)
 }
 
-// ListenPacket opens a UDP socket on the tunnel for UDP-over-TCP relaying. See
+// OpenPacket opens a UDP socket on the tunnel for UDP-over-TCP relaying.
+// Datagram targets are resolved and policy-checked per write; see
 // Tunnel.ListenPacket for the dual-stack dispatch behavior.
-func (o *Outbound) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+func (o *Outbound) OpenPacket(ctx context.Context) (anytls.PacketConn, error) {
+	tunnel, err := o.currentTunnel()
+	if err != nil {
+		return nil, err
+	}
+	conn, err := tunnel.ListenPacket(ctx, "udp", "")
+	if err != nil {
+		return nil, err
+	}
+	return newTunnelPacketConn(conn, tunnel, o.AllowPrivateTargets), nil
+}
+
+// currentTunnel returns the provisioned tunnel, or an error once Cleanup has
+// released it.
+func (o *Outbound) currentTunnel() (*Tunnel, error) {
 	o.mu.RLock()
 	tunnel := o.tunnel
 	o.mu.RUnlock()
 	if tunnel == nil {
-		return nil, fmt.Errorf("wireguard outbound not provisioned")
+		return nil, errNotProvisioned
 	}
-	return tunnel.ListenPacket(ctx, network, address)
+	return tunnel, nil
 }
 
 // Cleanup tears down the tunnel on config reload or shutdown. A tunnel
@@ -176,6 +207,20 @@ func (o *Outbound) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			if d.NextArg() {
 				return d.ArgErr()
 			}
+		case "allow_private_targets":
+			// Bare directive means true; an explicit boolean is accepted too.
+			value := true
+			if d.NextArg() {
+				parsed, err := strconv.ParseBool(d.Val())
+				if err != nil {
+					return d.Errf("parsing allow_private_targets: %v", err)
+				}
+				value = parsed
+				if d.NextArg() {
+					return d.ArgErr()
+				}
+			}
+			o.AllowPrivateTargets = value
 		default:
 			return d.Errf("unrecognized wireguard outbound option %q", d.Val())
 		}
@@ -188,13 +233,7 @@ var (
 	_ caddy.Provisioner     = (*Outbound)(nil)
 	_ caddy.CleanerUpper    = (*Outbound)(nil)
 	_ caddyfile.Unmarshaler = (*Outbound)(nil)
+	_ anytls.Outbound       = (*Outbound)(nil)
+	_ anytls.StreamOutbound = (*Outbound)(nil)
+	_ anytls.PacketConn     = (*tunnelPacketConn)(nil)
 )
-
-// compile-time assertion that Outbound satisfies the anytls outbound contract
-// (structurally identical to anytls.Outbound, kept local to avoid importing the
-// main module and its dependency tree).
-var _ interface {
-	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
-	DialContext(ctx context.Context, network, address string) (net.Conn, error)
-	ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error)
-} = (*Outbound)(nil)

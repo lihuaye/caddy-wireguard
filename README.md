@@ -8,14 +8,14 @@
 | --- | --- | --- |
 | 全局隧道 App | `wireguard` | 集中定义**命名隧道**，供下面两个模块按名引用、共享同一个 device |
 | reverse_proxy transport | `http.reverse_proxy.transport.wireguard` | 把 `reverse_proxy` 的上游拨号送进隧道——**内网转发**：公网 Caddy 反代家里/内网的服务 |
-| anytls 出站 | `caddy.listeners.anytls.outbounds.wireguard` | [caddy-anytls](https://github.com/evaneonf/caddy-anytls) 的出站，认证后的代理流量经隧道从出口主机出网 |
+| anytls 出站 | `caddy.listeners.anytls.outbounds.wireguard` | [caddy-anytls](https://github.com/evaneonf/caddy-anytls)（v0.4.0+）的出站，认证后的代理流量经隧道从出口主机出网 |
 
 ## 构建
 
 ```sh
 xcaddy build \
     --with github.com/lihuaye/caddy-wireguard
-# 需要 anytls 出站时再加：
+# 需要 anytls 出站时再加（要求 caddy-anytls v0.4.0 或更新版本）：
 #   --with github.com/evaneonf/caddy-anytls
 ```
 
@@ -38,7 +38,7 @@ xcaddy build \
 }
 ```
 
-`tunnel <name> { … }` 块内的选项与下文 anytls 出站的内联选项完全一致（见选项表）。同名全局块或同名隧道重复定义会在配置加载时报错。
+`tunnel <name> { … }` 块内的选项与下文 anytls 出站的内联隧道选项完全一致（见选项表；出站独有的 `tunnel` 与 `allow_private_targets` 除外）。同名全局块或同名隧道重复定义会在配置加载时报错。
 
 ## reverse_proxy 内网转发
 
@@ -81,12 +81,17 @@ https 上游（`reverse_proxy https://…`）自动启用到上游的 TLS，主�
 
 ## anytls 出站
 
+需要 [caddy-anytls](https://github.com/evaneonf/caddy-anytls) **v0.4.0 或更新版本**：出站接口在 v0.4.0 重新设计，本插件从该版本起直接依赖它，旧版本不兼容。出站必须先具名声明，再由 `default_outbound` 或 `user` 的第三个参数引用：
+
 ```caddyfile
 anytls {
-    user phone-1 strong-password
-    outbound wireguard {
+    outbound home wireguard {
         tunnel home    # 引用命名隧道（推荐，可与 transport 共享）
     }
+    default_outbound home
+
+    user phone-1  strong-password          # 走默认出站 home
+    user laptop-1 another-password direct  # 显式直连，不进隧道
 }
 ```
 
@@ -94,8 +99,7 @@ anytls {
 
 ```caddyfile
 anytls {
-    user phone-1 strong-password
-    outbound wireguard {
+    outbound home wireguard {
         private_key          <base64 客户端私钥>
         peer_public_key      <base64 服务端公钥>
         preshared_key        <base64 预共享密钥，可选>
@@ -107,19 +111,22 @@ anytls {
         persistent_keepalive 25
         log_level            error
     }
+    default_outbound home
+    user phone-1 strong-password
 }
 ```
 
 | 选项 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `tunnel` | 否 | 无 | 引用全局 App 的命名隧道，与以下所有内联选项互斥 |
+| `tunnel` | 否 | 无 | 引用全局 App 的命名隧道，与以下所有内联隧道选项互斥 |
+| `allow_private_targets` | 否 | `false` | 允许认证用户经隧道访问私网、回环、链路本地等目标（写成 `allow_private_targets` 或 `allow_private_targets true`）。默认拒绝：隧道出口通常就在家宽局域网里，否则每个代理用户都能扫描它。域名解析结果中只要有一个私网地址，整个目标被拒绝。这延续了 caddy-anytls v0.4.0 之前自带的默认策略 |
 | `private_key` | 内联时必填 | 无 | 本端 WireGuard 私钥，`wg genkey` 生成的 base64（也接受 hex） |
 | `peer_public_key` | 内联时必填 | 无 | 对端（出口主机）公钥 |
 | `preshared_key` | 否 | 无 | 可选的对称预共享密钥 |
 | `endpoint` | 内联时必填 | 无 | 对端 UDP 端点 `host:port`，host 在启动时解析一次 |
 | `address` | 内联时必填 | 无 | 隧道接口本端地址，可写多个；`/prefix` 后缀会被忽略 |
 | `allowed_ips` | 否 | `0.0.0.0/0 ::/0` | 路由进隧道的目标网段 |
-| `dns` | 否 | `1.1.1.1 8.8.8.8` | 隧道内可达的解析器；anytls 出站解析目标主机名（`LookupNetIP`）与 reverse_proxy 上游主机名经此查询。默认走公共 DNS（经隧道出口解析，不泄漏），需被 `allowed_ips` 覆盖到才可达；用内网解析器或收窄了 `allowed_ips` 时请显式配置 |
+| `dns` | 否 | `1.1.1.1 8.8.8.8` | 隧道内可达的解析器；anytls 出站的目标域名与 reverse_proxy 上游主机名经此查询。默认走公共 DNS（经隧道出口解析，不泄漏），需被 `allowed_ips` 覆盖到才可达；用内网解析器或收窄了 `allowed_ips` 时请显式配置 |
 | `mtu` | 否 | `1420` | 隧道接口 MTU（见「说明与限制」的 MTU 一节） |
 | `persistent_keepalive` / `keepalive` | 否 | `0`（关闭） | 保活间隔（秒），对端在 NAT 后建议设 25 |
 | `log_level` | 否 | `error` | `silent` / `error` / `verbose` |
@@ -163,7 +170,7 @@ AllowedIPs = 10.7.0.2/32
 - **家宽换 IP 后隧道不会自愈。** `endpoint` 的域名只在启动时解析一次；家宽重拨换 IP（DDNS 更新了域名）后，Caddy 会一直朝旧 IP 发包，**全部经隧道的服务不可用，直到手动 `caddy reload`**。缓解：用 cron 定时 reload，或监控探活失败时触发 reload。运行时重解析在计划中，尚未实现。
 - **不要在运行着同密钥实例的机器上跑 `caddy validate`。** validate 和失败的 reload 都会走完整 Provision——真实建 device、bind UDP、发起握手，瞬间抢走生产实例的 endpoint（有 keepalive 时约一个保活周期内自愈）。
 - **MTU：默认 `1420` 按 underlay MTU 1500 计算。** 家宽常见 PPPoE（MTU 1492）或 IPv6 underlay 时外层 UDP 会超限分片，而家用路由器/运营商普遍丢分片，症状是「小请求正常、大响应卡死」。PPPoE 建议 `mtu 1412` 或更小（IPv4 underlay：underlay MTU − 80；IPv6 underlay 再减 20）。
-- **anytls 出站场景下目标域名经隧道解析。** 出站实现了 anytls 的 `LookupNetIP`：认证用户的目标主机名由隧道内 netstack 向隧道 DNS（默认 `1.1.1.1 8.8.8.8`，`dns` 可覆盖）查询，解析结果回给 anytls 做目标策略校验后再拨号——DNS 与目标流量走同一出口，不经运行 Caddy 机器的系统解析器泄漏（字面 IP 目标不查 DNS，netstack 直接短路返回）。默认解析器需被 `allowed_ips` 覆盖到才可达，收窄了 `allowed_ips` 或要用内网解析器时请显式配 `dns`。`endpoint`（WireGuard 服务器地址）的解析是例外：建隧道前隧道尚不存在，仍用宿主机解析器，且域名 endpoint 优先选用 IPv4 结果，避免 AAAA 优先而本机无 IPv6 时握手到不可达地址。
-- UDP over TCP（UoT，anytls 出站场景）通过隧道内的 netstack UDP socket 转发。netstack 的 UDP socket 是单地址族的：隧道同时配置 IPv4 和 IPv6 地址时会各开一个 socket 按目标地址族分发；只配一个族时另一族的 UoT 目标不可达。
+- **anytls 出站场景下目标由本插件解析、检查、拨号。** caddy-anytls v0.4.0 起不再解析目标、也不做目标策略，未解析的目标地址直接交给出站。本插件用隧道内 netstack 向隧道 DNS（默认 `1.1.1.1 8.8.8.8`，`dns` 可覆盖）解析域名，按 `allow_private_targets` 检查全部解析结果，过滤掉隧道没有源地址的地址族，再逐个地址经隧道拨号（每个地址分得剩余超时的均等份额，最少 2 秒）。DNS 与目标流量走同一出口，不经运行 Caddy 机器的系统解析器泄漏；字面 IP 目标不查 DNS。默认解析器需被 `allowed_ips` 覆盖到才可达，收窄了 `allowed_ips` 或要用内网解析器时请显式配 `dns`。`endpoint`（WireGuard 服务器地址）的解析是例外：建隧道前隧道尚不存在，仍用宿主机解析器，且域名 endpoint 优先选用 IPv4 结果，避免 AAAA 优先而本机无 IPv6 时握手到不可达地址。
+- UDP over TCP（UoT，anytls 出站场景）通过隧道内的 netstack UDP socket 转发。域名目标在发送时经隧道 DNS 解析并按同一策略检查，结果按连接缓存 30 秒、最多 256 条，因为 netstack 没有解析器缓存。netstack 的 UDP socket 是单地址族的：隧道同时配置 IPv4 和 IPv6 地址时会各开一个 socket 按目标地址族分发；只配一个族时另一族的 UoT 目标不可达。
 - 隧道内的 TCP 连接是 gVisor netstack 连接，**没有操作系统级 TCP keepalive**。对端静默死亡时，reverse_proxy 场景靠 `dial_timeout` + 健康检查兜底，anytls 场景靠会话 `idle_timeout` 回收。`persistent_keepalive` 只保活 WireGuard 隧道本身，不覆盖隧道内的单条 TCP 流。
 - 配置 reload / 卸载时隧道会被主动关闭（`caddy.CleanerUpper`）；共享隧道归 App 所有，transport/出站只借用、不关闭。

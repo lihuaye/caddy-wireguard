@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 func TestDecodeKeyAcceptsBase64AndHex(t *testing.T) {
@@ -121,6 +123,33 @@ func TestUnmarshalCaddyfileTunnelReference(t *testing.T) {
 		if err := o.UnmarshalCaddyfile(caddyfile.NewTestDispenser(input)); err == nil {
 			t.Errorf("UnmarshalCaddyfile(tunnel %s) error = nil, want error", name)
 		}
+	}
+}
+
+func TestUnmarshalCaddyfileAllowPrivateTargets(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    bool
+		wantErr bool
+	}{
+		{name: "bare", input: "wireguard {\n\ttunnel home\n\tallow_private_targets\n}", want: true},
+		{name: "explicit true", input: "wireguard {\n\tallow_private_targets true\n}", want: true},
+		{name: "explicit false", input: "wireguard {\n\tallow_private_targets false\n}", want: false},
+		{name: "not a bool", input: "wireguard {\n\tallow_private_targets maybe\n}", wantErr: true},
+		{name: "two args", input: "wireguard {\n\tallow_private_targets true false\n}", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var o Outbound
+			err := o.UnmarshalCaddyfile(caddyfile.NewTestDispenser(tt.input))
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("UnmarshalCaddyfile() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err == nil && o.AllowPrivateTargets != tt.want {
+				t.Fatalf("AllowPrivateTargets = %v, want %v", o.AllowPrivateTargets, tt.want)
+			}
+		})
 	}
 }
 
@@ -238,11 +267,11 @@ func TestOutboundTunnelReferenceBorrowsAppTunnel(t *testing.T) {
 	if err := o.Cleanup(); err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
-	if _, err := o.DialContext(t.Context(), "tcp", "10.7.0.1:80"); err == nil {
-		t.Fatal("DialContext() after Cleanup error = nil, want not-provisioned error")
+	if _, err := o.DialContext(t.Context(), M.ParseSocksaddr("10.7.0.1:80")); !errors.Is(err, errNotProvisioned) {
+		t.Fatalf("DialContext() after Cleanup error = %v, want %v", err, errNotProvisioned)
 	}
-	if _, err := o.LookupNetIP(t.Context(), "ip", "example.com"); err == nil {
-		t.Fatal("LookupNetIP() after Cleanup error = nil, want not-provisioned error")
+	if _, err := o.OpenPacket(t.Context()); !errors.Is(err, errNotProvisioned) {
+		t.Fatalf("OpenPacket() after Cleanup error = %v, want %v", err, errNotProvisioned)
 	}
 	again, err := app.Tunnel("home")
 	if err != nil {
@@ -372,6 +401,15 @@ func TestOutboundJSONMarshalIsFlat(t *testing.T) {
 	}
 	if string(withRef) != `{"tunnel":"home"}` {
 		t.Fatalf(`json.Marshal(tunnel ref) = %s, want {"tunnel":"home"}`, withRef)
+	}
+
+	// allow_private_targets is omitempty as well and lands as a top-level key.
+	withPolicy, err := json.Marshal(&Outbound{TunnelName: "home", AllowPrivateTargets: true})
+	if err != nil {
+		t.Fatalf("json.Marshal(policy) error = %v", err)
+	}
+	if string(withPolicy) != `{"tunnel":"home","allow_private_targets":true}` {
+		t.Fatalf(`json.Marshal(policy) = %s, want {"tunnel":"home","allow_private_targets":true}`, withPolicy)
 	}
 }
 

@@ -9,6 +9,7 @@ package caddywireguard
 //	peer A (client, this plugin)          peer B (server, raw wireguard-go)
 //	caddy.Load: apps.wireguard "itest" ── UDP 127.0.0.1:<port> ── netstack
 //	Transport / Outbound reference           HTTP :80 / HTTPS :443 servers
+//	                                         DNS :53 / UDP echo :5353
 //
 // Peer B is built with the raw wireguard-go API because TunnelConfig has no
 // listen_port (it is a client-side config surface); the port is bound by the
@@ -25,6 +26,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -39,7 +41,10 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/reverseproxy"
+	anytls "github.com/evaneonf/caddy-anytls"
+	M "github.com/sagernet/sing/common/metadata"
 	"golang.org/x/crypto/curve25519"
+	"golang.org/x/net/dns/dnsmessage"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun/netstack"
@@ -52,6 +57,10 @@ const (
 
 	tunnelHTTPBody  = "hello from inside the tunnel"
 	tunnelHTTPSBody = "hello from inside the tunnel over TLS"
+
+	// tunnelDNSName is served by the DNS server inside the tunnel and points
+	// at peer B, so the outbound must resolve it through the tunnel.
+	tunnelDNSName = "target.itest"
 
 	// integrationTimeout bounds each network step. The WireGuard handshake is
 	// lazy (triggered by the first dial) and retries every 5s on loss, so this
@@ -236,6 +245,13 @@ func TestIntegrationWireGuardEndToEnd(t *testing.T) {
 	startTunnelHTTPServer(t, bNet, netip.AddrPortFrom(netip.MustParseAddr(peerBAddr), 80), nil, tunnelHTTPBody)
 	startTunnelHTTPServer(t, bNet, netip.AddrPortFrom(netip.MustParseAddr(peerBAddr), 443), &cert, tunnelHTTPSBody)
 
+	// In-tunnel DNS and UDP echo servers exercise the outbound's own target
+	// resolution and its UDP path.
+	peerB := netip.MustParseAddr(peerBAddr)
+	startTunnelDNSServer(t, bNet, netip.AddrPortFrom(peerB, 53), tunnelDNSName+".", peerB)
+	echoAddr := netip.AddrPortFrom(peerB, 5353)
+	startTunnelUDPEcho(t, bNet, echoAddr)
+
 	// Peer A: a real caddy config defining the named tunnel "itest".
 	cfgJSON := fmt.Sprintf(`{
 		"admin": {"disabled": true, "config": {"persist": false}},
@@ -248,12 +264,13 @@ func TestIntegrationWireGuardEndToEnd(t *testing.T) {
 						"endpoint": "127.0.0.1:%d",
 						"addresses": ["%s/32"],
 						"allowed_ips": ["10.7.0.0/24"],
+						"dns": ["%s"],
 						"log_level": "silent"
 					}
 				}
 			}
 		}
-	}`, aPriv, bPub, bPort, peerAAddr)
+	}`, aPriv, bPub, bPort, peerAAddr, peerBAddr)
 	if err := caddy.Load([]byte(cfgJSON), true); err != nil {
 		t.Fatalf("caddy.Load() error = %v", err)
 	}
@@ -329,49 +346,206 @@ func TestIntegrationWireGuardEndToEnd(t *testing.T) {
 		dialCtx, cancel := context.WithTimeout(t.Context(), integrationTimeout)
 		defer cancel()
 
-		// A literal target resolves through the tunnel without a DNS round-trip
-		// and must come back as the same address, filtered by family.
-		addrs, err := o.LookupNetIP(dialCtx, "ip", peerBAddr)
-		if err != nil {
-			t.Fatalf("Outbound.LookupNetIP() error = %v", err)
-		}
-		want := netip.MustParseAddr(peerBAddr)
-		if len(addrs) != 1 || addrs[0] != want {
-			t.Fatalf("LookupNetIP(%q) = %v, want [%v]", peerBAddr, addrs, want)
-		}
-		if v6, err := o.LookupNetIP(dialCtx, "ip6", peerBAddr); err == nil {
-			t.Fatalf("LookupNetIP(ip6) on IPv4 literal = %v, want no-suitable-address error", v6)
-		}
+		target := M.ParseSocksaddr(net.JoinHostPort(peerBAddr, "80"))
 
-		tcpConn, err := o.DialContext(dialCtx, "tcp", net.JoinHostPort(peerBAddr, "80"))
-		if err != nil {
-			t.Fatalf("Outbound.DialContext() error = %v", err)
+		// The peers live in 10.7.0.0/24, so the default policy refuses them
+		// before any dial happens.
+		if _, err := o.DialContext(dialCtx, target); !errors.Is(err, errPrivateTargetDenied) {
+			t.Fatalf("DialContext(%s) under the default policy error = %v, want %v", target, err, errPrivateTargetDenied)
 		}
-		defer tcpConn.Close()
-		if err := tcpConn.SetDeadline(time.Now().Add(integrationTimeout)); err != nil {
-			t.Fatalf("SetDeadline() error = %v", err)
-		}
+		o.AllowPrivateTargets = true
 
-		req, err := http.NewRequest(http.MethodGet, "http://"+peerBAddr+"/", nil)
+		// A literal target dials straight through the tunnel.
+		conn, err := o.DialContext(dialCtx, target)
 		if err != nil {
-			t.Fatalf("http.NewRequest() error = %v", err)
+			t.Fatalf("Outbound.DialContext(%s) error = %v", target, err)
 		}
-		if err := req.Write(tcpConn); err != nil {
-			t.Fatalf("writing request over tunnel conn: %v", err)
-		}
-		resp, err := http.ReadResponse(bufio.NewReader(tcpConn), req)
-		if err != nil {
-			t.Fatalf("http.ReadResponse() error = %v", err)
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			t.Fatalf("reading body: %v", err)
-		}
-		if string(body) != tunnelHTTPBody {
+		if body := httpGetOverConn(t, conn, "http://"+peerBAddr+"/"); body != tunnelHTTPBody {
 			t.Fatalf("body = %q, want %q", body, tunnelHTTPBody)
 		}
+
+		// A domain target is resolved by the DNS server inside the tunnel,
+		// policy-checked, and dialed through the same tunnel.
+		domainTarget := M.ParseSocksaddr(tunnelDNSName + ":80")
+		conn, err = o.DialContext(dialCtx, domainTarget)
+		if err != nil {
+			t.Fatalf("Outbound.DialContext(%s) error = %v", domainTarget, err)
+		}
+		if body := httpGetOverConn(t, conn, "http://"+tunnelDNSName+"/"); body != tunnelHTTPBody {
+			t.Fatalf("body = %q, want %q", body, tunnelHTTPBody)
+		}
+
+		// UDP: literal and domain targets both reach the in-tunnel echo
+		// server, and the echo comes back attributed to the literal address.
+		pc, err := o.OpenPacket(dialCtx)
+		if err != nil {
+			t.Fatalf("Outbound.OpenPacket() error = %v", err)
+		}
+		defer pc.Close()
+		echoPort := strconv.Itoa(int(echoAddr.Port()))
+		for _, dest := range []M.Socksaddr{
+			M.ParseSocksaddr(net.JoinHostPort(peerBAddr, echoPort)),
+			M.ParseSocksaddr(tunnelDNSName + ":" + echoPort),
+		} {
+			payload := []byte("ping " + dest.String())
+			if err := pc.WritePacket(payload, dest); err != nil {
+				t.Fatalf("WritePacket(%s) error = %v", dest, err)
+			}
+			got, source := readPacketWithin(t, pc, integrationTimeout)
+			if string(got) != string(payload) {
+				t.Fatalf("echo for %s = %q, want %q", dest, got, payload)
+			}
+			if want := M.SocksaddrFromNetIP(echoAddr); source != want {
+				t.Fatalf("echo source for %s = %v, want %v", dest, source, want)
+			}
+		}
 	})
+}
+
+// startTunnelDNSServer answers A queries for name (fully qualified, with the
+// trailing dot) with answer on the peer's netstack. Every other question gets
+// an empty NOERROR reply so the resolver's AAAA lookup completes at once.
+func startTunnelDNSServer(t *testing.T, tnet *netstack.Net, listen netip.AddrPort, name string, answer netip.Addr) {
+	t.Helper()
+	pc, err := tnet.ListenUDPAddrPort(listen)
+	if err != nil {
+		t.Fatalf("netstack ListenUDPAddrPort(%s) error = %v", listen, err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			reply, err := buildDNSReply(buf[:n], name, answer)
+			if err != nil {
+				continue
+			}
+			_, _ = pc.WriteTo(reply, from)
+		}
+	}()
+}
+
+// buildDNSReply echoes the query's questions and adds an A record for name.
+func buildDNSReply(query []byte, name string, answer netip.Addr) ([]byte, error) {
+	var parser dnsmessage.Parser
+	header, err := parser.Start(query)
+	if err != nil {
+		return nil, err
+	}
+	questions, err := parser.AllQuestions()
+	if err != nil {
+		return nil, err
+	}
+	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+		ID:                 header.ID,
+		Response:           true,
+		Authoritative:      true,
+		RecursionDesired:   header.RecursionDesired,
+		RecursionAvailable: true,
+	})
+	if err := builder.StartQuestions(); err != nil {
+		return nil, err
+	}
+	for _, q := range questions {
+		if err := builder.Question(q); err != nil {
+			return nil, err
+		}
+	}
+	if err := builder.StartAnswers(); err != nil {
+		return nil, err
+	}
+	for _, q := range questions {
+		if q.Type != dnsmessage.TypeA || !strings.EqualFold(q.Name.String(), name) {
+			continue
+		}
+		err := builder.AResource(
+			dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+			dnsmessage.AResource{A: answer.As4()},
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return builder.Finish()
+}
+
+// startTunnelUDPEcho reflects every datagram back to its sender on the
+// peer's netstack.
+func startTunnelUDPEcho(t *testing.T, tnet *netstack.Net, listen netip.AddrPort) {
+	t.Helper()
+	pc, err := tnet.ListenUDPAddrPort(listen)
+	if err != nil {
+		t.Fatalf("netstack ListenUDPAddrPort(%s) error = %v", listen, err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = pc.WriteTo(buf[:n], from)
+		}
+	}()
+}
+
+// httpGetOverConn sends one GET for rawURL over an established tunnel
+// connection and returns the response body. It closes conn.
+func httpGetOverConn(t *testing.T, conn net.Conn, rawURL string) string {
+	t.Helper()
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(integrationTimeout)); err != nil {
+		t.Fatalf("SetDeadline() error = %v", err)
+	}
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest() error = %v", err)
+	}
+	if err := req.Write(conn); err != nil {
+		t.Fatalf("writing request over tunnel conn: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		t.Fatalf("http.ReadResponse() error = %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("reading body: %v", err)
+	}
+	return string(body)
+}
+
+// readPacketWithin reads one datagram from pc, failing the test if none
+// arrives within timeout. On timeout it closes pc to unblock the reader.
+func readPacketWithin(t *testing.T, pc anytls.PacketConn, timeout time.Duration) ([]byte, M.Socksaddr) {
+	t.Helper()
+	type packet struct {
+		data   []byte
+		source M.Socksaddr
+		err    error
+	}
+	packets := make(chan packet, 1)
+	go func() {
+		buf := make([]byte, 1500)
+		n, source, err := pc.ReadPacket(buf)
+		packets <- packet{data: buf[:n], source: source, err: err}
+	}()
+	select {
+	case p := <-packets:
+		if p.err != nil {
+			t.Fatalf("ReadPacket() error = %v", p.err)
+		}
+		return p.data, p.source
+	case <-time.After(timeout):
+		_ = pc.Close()
+		t.Fatal("ReadPacket() timed out")
+	}
+	return nil, M.Socksaddr{}
 }
 
 // findWireguardTransports walks decoded config JSON and collects every object
@@ -481,4 +655,95 @@ func TestAdaptCaddyfileWireGuardTransport(t *testing.T) {
 			t.Fatalf(`transport "tls" field = %v (%T), want a JSON object set by EnableTLS`, tr["tls"], tr["tls"])
 		}
 	})
+}
+
+// TestAdaptCaddyfileAnyTLSOutbound loads a complete Caddyfile in which the
+// anytls listener wrapper references this outbound by name. caddy-anytls
+// asserts its Outbound interface while adapting, so this is the end-to-end
+// check that the plugin still satisfies the v0.4.0 contract.
+func TestAdaptCaddyfileAnyTLSOutbound(t *testing.T) {
+	adapter := caddyconfig.GetAdapter("caddyfile")
+	if adapter == nil {
+		t.Fatal(`caddyconfig.GetAdapter("caddyfile") = nil`)
+	}
+
+	input := `{
+	wireguard {
+		tunnel home {
+			private_key aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8tMDA=
+			peer_public_key d29ybGQtd29ybGQtd29ybGQtd29ybGQtd29ybGQtMDA=
+			endpoint home.example.com:51820
+			address 10.7.0.2/32
+		}
+	}
+	servers :443 {
+		listener_wrappers {
+			anytls {
+				outbound home wireguard {
+					tunnel home
+					allow_private_targets
+				}
+				default_outbound home
+				user phone-1 strong-password
+				user laptop-1 another-password direct
+			}
+		}
+	}
+}
+
+example.com {
+	respond "ok"
+}
+`
+	adapted, warnings, err := adapter.Adapt([]byte(input), nil)
+	if err != nil {
+		t.Fatalf("Adapt() error = %v (warnings: %v)", err, warnings)
+	}
+
+	var cfg struct {
+		Apps struct {
+			HTTP struct {
+				Servers map[string]struct {
+					ListenerWrappers []json.RawMessage `json:"listener_wrappers"`
+				} `json:"servers"`
+			} `json:"http"`
+		} `json:"apps"`
+	}
+	if err := json.Unmarshal(adapted, &cfg); err != nil {
+		t.Fatalf("json.Unmarshal(adapted config) error = %v", err)
+	}
+
+	var wrapper struct {
+		Wrapper         string `json:"wrapper"`
+		DefaultOutbound string `json:"default_outbound"`
+		Outbounds       map[string]struct {
+			Dialer              string `json:"dialer"`
+			Tunnel              string `json:"tunnel"`
+			AllowPrivateTargets bool   `json:"allow_private_targets"`
+		} `json:"outbounds"`
+	}
+	var found bool
+	for _, server := range cfg.Apps.HTTP.Servers {
+		for _, raw := range server.ListenerWrappers {
+			if err := json.Unmarshal(raw, &wrapper); err != nil {
+				t.Fatalf("json.Unmarshal(listener wrapper) error = %v", err)
+			}
+			if wrapper.Wrapper == "anytls" {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("adapted config has no anytls listener wrapper:\n%s", adapted)
+	}
+	if wrapper.DefaultOutbound != "home" {
+		t.Fatalf("default_outbound = %q, want home", wrapper.DefaultOutbound)
+	}
+	home, ok := wrapper.Outbounds["home"]
+	if !ok {
+		t.Fatalf("adapted anytls wrapper lacks outbound home:\n%s", adapted)
+	}
+	if home.Dialer != "wireguard" || home.Tunnel != "home" || !home.AllowPrivateTargets {
+		t.Fatalf("outbound home = %+v, want dialer wireguard, tunnel home, allow_private_targets true", home)
+	}
 }

@@ -10,7 +10,7 @@
 //     dials upstreams through a named tunnel, e.g. to reach LAN services
 //     behind a home broadband connection from a public Caddy
 //   - caddy.listeners.anytls.outbounds.wireguard: an outbound for
-//     caddy-anytls (v0.4.0 or later) that routes authenticated proxy egress
+//     caddy-anytls (v0.5.1 or later) that routes authenticated proxy egress
 //     through the tunnel
 //
 // Build it into Caddy:

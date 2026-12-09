@@ -8,14 +8,14 @@
 | --- | --- | --- |
 | 全局隧道 App | `wireguard` | 集中定义**命名隧道**，供下面两个模块按名引用、共享同一个 device |
 | reverse_proxy transport | `http.reverse_proxy.transport.wireguard` | 把 `reverse_proxy` 的上游拨号送进隧道——**内网转发**：公网 Caddy 反代家里/内网的服务 |
-| anytls 出站 | `caddy.listeners.anytls.outbounds.wireguard` | [caddy-anytls](https://github.com/evaneonf/caddy-anytls)（v0.4.0+）的出站，认证后的代理流量经隧道从出口主机出网 |
+| anytls 出站 | `caddy.listeners.anytls.outbounds.wireguard` | [caddy-anytls](https://github.com/evaneonf/caddy-anytls)（v0.5.1+）的出站，认证后的代理流量经隧道从出口主机出网 |
 
 ## 构建
 
 ```sh
 xcaddy build \
     --with github.com/lihuaye/caddy-wireguard
-# 需要 anytls 出站时再加（要求 caddy-anytls v0.4.0 或更新版本）：
+# 需要 anytls 出站时再加（要求 caddy-anytls v0.5.1 或更新版本）：
 #   --with github.com/evaneonf/caddy-anytls
 ```
 
@@ -81,10 +81,11 @@ https 上游（`reverse_proxy https://…`）自动启用到上游的 TLS，主�
 
 ## anytls 出站
 
-需要 [caddy-anytls](https://github.com/evaneonf/caddy-anytls) **v0.4.0 或更新版本**：出站接口在 v0.4.0 重新设计，本插件从该版本起直接依赖它，旧版本不兼容。出站必须先具名声明，再由 `default_outbound` 或 `user` 的第三个参数引用：
+需要 [caddy-anytls](https://github.com/evaneonf/caddy-anytls) **v0.5.1 或更新版本**（本插件的 go.mod 要求 v0.5.1）：出站接口在 v0.4.0 重新设计，本插件从该版本起直接依赖它，更早的版本不兼容。caddy-anytls v0.5 起 `anytls` 块必须写 `sni`，只有 SNI 与它相同的 TLS 连接才按 AnyTLS 处理，其余交给网站；从 v0.4 升级时还要删掉已移除的 `fallback`、`node_host` 等 `node_*` 选项和 `padding_scheme`，否则配置加载失败。出站必须先具名声明，再由 `default_outbound` 或 `user` 的第三个参数引用：
 
 ```caddyfile
 anytls {
+    sni proxy.example.com  # 必填，与客户端节点的 SNI 相同
     outbound home wireguard {
         tunnel home    # 引用命名隧道（推荐，可与 transport 共享）
     }
@@ -99,6 +100,7 @@ anytls {
 
 ```caddyfile
 anytls {
+    sni proxy.example.com
     outbound home wireguard {
         private_key          <base64 客户端私钥>
         peer_public_key      <base64 服务端公钥>

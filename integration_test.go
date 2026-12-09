@@ -660,7 +660,8 @@ func TestAdaptCaddyfileWireGuardTransport(t *testing.T) {
 // TestAdaptCaddyfileAnyTLSOutbound loads a complete Caddyfile in which the
 // anytls listener wrapper references this outbound by name. caddy-anytls
 // asserts its Outbound interface while adapting, so this is the end-to-end
-// check that the plugin still satisfies the v0.4.0 contract.
+// check that the plugin still satisfies the contract of v0.5.1, which also
+// requires sni.
 func TestAdaptCaddyfileAnyTLSOutbound(t *testing.T) {
 	adapter := caddyconfig.GetAdapter("caddyfile")
 	if adapter == nil {
@@ -679,6 +680,7 @@ func TestAdaptCaddyfileAnyTLSOutbound(t *testing.T) {
 	servers :443 {
 		listener_wrappers {
 			anytls {
+				sni example.com
 				outbound home wireguard {
 					tunnel home
 					allow_private_targets

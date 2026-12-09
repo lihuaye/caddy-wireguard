@@ -1,0 +1,14 @@
+.git
+.idea
+.vscode
+.trellis
+.agents
+.claude
+.codex
+AGENTS.md
+Dockerfile
+.dockerignore
+caddy
+*.test
+*.out
+coverage.txt

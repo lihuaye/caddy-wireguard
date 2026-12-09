@@ -19,6 +19,29 @@ xcaddy build \
 #   --with github.com/evaneonf/caddy-anytls
 ```
 
+## Docker 镜像
+
+仓库自带 [Dockerfile](Dockerfile)，产出同时包含 caddy-anytls 与本插件的 Caddy 镜像（上游 caddy-anytls 不再发布 WireGuard 变体镜像）。本插件按当前检出的源码编译，caddy-anytls 由构建参数 `CADDY_ANYTLS_VERSION`（默认 `v0.5.1`）指定，需满足 go.mod 的版本要求：
+
+```sh
+docker build -t caddy-anytls-wireguard .
+# 访问不了 proxy.golang.org 的网络：
+docker build --build-arg GOPROXY=https://goproxy.cn,direct -t caddy-anytls-wireguard .
+
+docker run --rm caddy-anytls-wireguard caddy list-modules | grep -E 'anytls|wireguard'
+```
+
+运行方式与 caddy-anytls 官方镜像一致，把放着 `Caddyfile` 的目录挂到 `/etc/caddy`、数据卷挂到 `/data`：
+
+```sh
+docker run -d --name caddy \
+  -p 80:80 -p 443:443 \
+  -v "$PWD/config:/etc/caddy:ro" \
+  -v caddy_data:/data \
+  --restart unless-stopped \
+  caddy-anytls-wireguard
+```
+
 ## 全局隧道 App：命名隧道
 
 在 Caddyfile 全局块里定义隧道，一次定义、处处引用。**同一套密钥全进程只能有一个 device**（见「说明与限制」），所以多个 site / 出站要共用隧道时，必须用命名隧道，而不是各配一份同密钥的内联配置。
